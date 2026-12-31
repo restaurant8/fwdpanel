@@ -22,7 +22,7 @@ unset TOKEN REPLY
 fail() { echo "$*" >&2; exit 1; }
 
 # BEGIN FWD_INSTALL_DEPS
-# 两个安装器都可独立分发。修改后请同步本段并运行 scripts/test-dependencies.py。
+# 两个安装器都可独立分发。修改本段时请同步更新两个安装器的依赖检查。
 fwd_check_host() {
   export -n NYA_PROXY INSTALL_PROXY
   local uid="$EUID" os="${OSTYPE:-}"
