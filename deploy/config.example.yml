@@ -1,0 +1,5 @@
+# Copy to the panel's private working directory as config.yml.
+# Use a separate directory and configuration for each node.
+listen: "127.0.0.1:8080"
+database-path: "sqlite3://panel.db"
+allow-register: false

@@ -4,6 +4,7 @@
 # （都带 -enable-terminal，方便试用在线终端）。在面板里新建设备组后，把
 # 「对接」里的密钥加进这个文件再重启脚本即可。
 set -e
+umask 077
 cd "$(dirname "$0")/.."
 mkdir -p demo/www
 [ -f demo/admin-password.txt ] || openssl rand -hex 8 > demo/admin-password.txt

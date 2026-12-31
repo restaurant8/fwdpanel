@@ -47,25 +47,3 @@
 | `GET /api/v1/admin/operations` | 查看策略、出口组、承载状态和动作 |
 | `PUT /api/v1/admin/operations/policy` | 提交完整策略和最新的 `revision`。遇到 409 时重新加载并核对其他管理员的改动 |
 | `GET /api/v1/admin/operations/reports` | `date=YYYY-MM-DD` 默认为面板当天。`format=json` 返回明细，`format=csv` 下载文件 |
-
-## 本机演示和验收
-
-构建后运行 `python3 scripts/demo-local.py`。脚本只为未配置过策略的原始本机示例出口组启用运维。管理员可以在「动作记录」打开历史监控，在「全局智能调度 → 决策详情」对照选中出口与候选出口的实际倍率。演示脚本保留手工修改后的运维策略。
-
-以下命令从项目根目录执行。本次验证使用 Go 1.27.5、Node.js 22.22 和 Python 3。Go 模块要求 1.27.4 或更新版本，直接运行前端测试需要 Node.js 22.18 或更新版本。集成测试使用独立的临时数据库、回环端口和临时节点。
-
-```sh
-bash scripts/build.sh
-(cd backend && go test -race ./... && go vet ./...)
-(cd nodeclient && go test -race ./... && go vet ./...)
-node --test frontend/tests/*.test.mjs
-python3 scripts/test-global.py --operations
-python3 scripts/test-global.py
-python3 scripts/test-scheduling.py
-python3 scripts/test-history.py
-python3 scripts/test-node-local.py
-```
-
-双入口、双出口的 `--operations` 测试将保留权重设为 10%，异常和健康观察各 5 秒，回切 20 秒。入口 A 在快线上持续传输时，两个入口都确认该线路降权，入口 B 的三条新连接全部分到另一出口。测试在回切过程中拒绝快线的新握手并重启面板，确认原连接可用，策略和保护状态保留。故障解除后两个入口都经过中间倍率，最终恢复到 100%。最后检查日报、权限、并发编辑冲突和停用回退。
-
-本版在 macOS 及离线 Linux ARM64 容器中完成了 SQLite 回环验证。Linux AMD64 系列已完成打包。公网环境、生产规模压力、AMD64 实机以及 MySQL 和 PostgreSQL 部署尚未实测。

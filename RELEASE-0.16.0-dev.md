@@ -67,17 +67,3 @@
 ```
 
 管理接口的单台升级、全部升级与开放接口的单台升级入口均改为创建受保护的计划。全部升级只选择符合条件的节点，默认串行。超过 100 台请分组操作。HTTP 202 表示已受理，最终结果以计划明细为准。预检冲突返回 409。
-
-## 复现和验收范围
-
-在源码根目录使用本项目 Go 工具链和 Python 3。脚本仅监听本机回环地址，构建临时面板、独立数据库和三个节点副本。`0.15.9-dev` 和 `0.15.8-dev` 是同一份源码设置的测试版本号。历史发行程序不具备这次新增的看护协议。
-
-```bash
-bash scripts/test-rollouts.sh
-bash scripts/test-rollouts.sh --scenario rollback
-(cd backend && go test -race ./... && go vet ./...)
-(cd nodeclient && FWDPANEL_TEST_ROLLOUT=1 go test -race ./... && go vet ./...)
-(cd frontend && npm ci && npm run build && node --test tests/*.test.mjs)
-```
-
-已在 macOS ARM64 本机，以及断网的 Linux ARM64、AMD64 容器中验收同组错开、长连接保护、冲突拒绝、控制计划、错误版本回滚、同长度换包拦截、面板重启续批、安装文件与节点 ID、升级后重启及 TCP 转发。另在 macOS 验证监听冲突、控制断线和连续两次成功升级。AMD64 v3 完成交叉构建及归档检查。尚未在独立 Linux 主机的 systemd、跨公网或 PostgreSQL 集群上演练本版升级。

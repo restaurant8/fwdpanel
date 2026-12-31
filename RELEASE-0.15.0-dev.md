@@ -54,30 +54,3 @@ enable-restart: true
 ## 进程退出后的恢复
 
 新的 Linux 服务文件包含 `Restart=always` 和 `RestartSec=3`，启动频率限制设为每 60 秒 6 次。更新面板或仅替换节点二进制不会更新已有的 systemd 单元，需通过安装脚本升级服务。频繁异常退出达到限制时，先排查日志和配置，再恢复服务。直接在终端运行节点时没有安装脚本提供的进程守护。面板的自动重启开关与系统服务的重启策略分别生效。
-
-## 本机演示
-
-在构建完成的目录运行 `python3 scripts/demo-local.py --self-heal`。原来的四个演示节点仍保留 `DISABLE_EXECUTE=1`。额外的 `demo-heal` 进程仅监听回环地址，提供 [HTTP 验证入口](http://127.0.0.1:18088/)，演示模式禁止在线终端、升级和卸载。首次初始化时专用演示节点使用 15 秒观察、10 秒复查、180 秒冷却、每小时 2 次的配置。已有策略会保留。
-
-在管理页选择 `demo-heal`，核对当前无活动会话后可测试手动重启。看任务记录和进程运行时长，再打开 HTTP 验证入口。若要模拟持续故障、面板离线或强制中断会话，请使用下面的独立测试脚本，它会单独创建临时数据库和回环端口。
-
-## 构建与验收
-
-本次使用 Go 1.27.5、Node.js 22.22 和 Python 3。源码要求 Go 1.27.4 或更新版本。直接运行前端测试需要 Node.js 22.18 或更新版本及已安装的前端依赖。在项目根目录执行以下命令。
-
-```sh
-bash scripts/build.sh
-(cd backend && go test -race ./... && go vet ./...)
-(cd nodeclient && go test -race ./... && go vet ./...)
-node --test frontend/tests/*.test.mjs
-python3 scripts/test-services.py
-python3 scripts/test-global.py --operations
-python3 scripts/test-global.py
-python3 scripts/test-history.py
-python3 scripts/test-scheduling.py
-python3 scripts/test-node-local.py
-```
-
-`test-services.py` 启动四个独立入口进程。它在一条正常的 TCP 流持续收发时占用另一个监听端口，确认面板自动同步、复查、等待会话结束后重启，端口冲突仍在时应明确报错。随后检查面板重启后的策略和冷却，停止面板后释放冲突端口，要求节点独立恢复转发。最后验证离线保护和手动强制重启。
-
-已验证 macOS 回环、离线 Linux ARM64 容器和本机转译运行的 Linux AMD64 安装包。使用 SQLite，尚未覆盖公网生产流量、真实 systemd 故障拉起、AMD64v3 实机、MySQL 或 PostgreSQL。
