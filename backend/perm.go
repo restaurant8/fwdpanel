@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const noDirectWord = "禁止单端"
+const noPersonalWord = "禁止单端"
 
 func parseIDs(s string) []uint {
 	out := []uint{}
@@ -46,15 +46,11 @@ func groupAllowsUser(g *DeviceGroup, u *User) bool {
 	return false
 }
 
-// outLimit 是入口组"限制出口"设置的解析结果。写法：
-//
-//	禁止单端            禁止单端转发，出口不限
-//	1,2,3              只允许使用 1、2、3 号出口，单端仍可用
-//	1,2,3,禁止单端      只允许使用 1、2、3 号出口，且禁止单端
-//	一个不存在的 ID     相当于只允许单端
+// 限制出口中的数字控制站点出口。新版的“禁止单端”仅限制自带出口。
+// 保留旧版入口权限直到管理员主动选择新版语义。
 type outLimit struct {
-	NoDirect bool
-	IDs      []uint
+	NoPersonal bool
+	IDs        []uint
 }
 
 func parseOutLimit(s string) (outLimit, error) {
@@ -63,12 +59,12 @@ func parseOutLimit(s string) (outLimit, error) {
 		p = strings.TrimSpace(p)
 		switch {
 		case p == "":
-		case p == noDirectWord:
-			o.NoDirect = true
+		case p == noPersonalWord:
+			o.NoPersonal = true
 		default:
 			n, err := strconv.ParseUint(p, 10, 32)
 			if err != nil || n == 0 {
-				return o, fmt.Errorf("限制出口写法错误: %q（应为出口组 ID 或"+noDirectWord+"，逗号分隔）", p)
+				return o, fmt.Errorf("限制出口写法错误: %q（应为出口组 ID 或"+noPersonalWord+"，逗号分隔）", p)
 			}
 			o.IDs = append(o.IDs, uint(n))
 		}
@@ -78,7 +74,7 @@ func parseOutLimit(s string) (outLimit, error) {
 
 func (o outLimit) allows(outID uint) bool {
 	if outID == 0 {
-		return !o.NoDirect
+		return !o.NoPersonal
 	}
 	if len(o.IDs) == 0 {
 		return true
@@ -91,7 +87,7 @@ func (o outLimit) allows(outID uint) bool {
 	return false
 }
 
-// checkRulePerm 检查用户能否把规则建在这对入口/出口上（out 为 nil 表示单端）。
+// checkRulePerm 检查用户是否有权使用此入口与出口。out 为空表示入口直出。
 // 创建规则和每次向节点下发规则时都会检查，所以管理员收紧权限后旧规则也会停用。
 func checkRulePerm(u *User, in, out *DeviceGroup) error {
 	if !groupAllowsUser(in, u) {
@@ -100,7 +96,7 @@ func checkRulePerm(u *User, in, out *DeviceGroup) error {
 	lim, _ := parseOutLimit(in.OutLimit)
 	if out == nil {
 		// 直接转发策略：0 禁止，1 可选，2 强制
-		if in.DirectPolicy == 0 || !lim.allows(0) {
+		if in.DirectPolicy == 0 || (!in.SplitOutPolicy && lim.NoPersonal) {
 			return fmt.Errorf("入口「%s」禁止直接转发，请选择出口", in.Name)
 		}
 		return nil
@@ -108,7 +104,11 @@ func checkRulePerm(u *User, in, out *DeviceGroup) error {
 	if in.DirectPolicy == 2 {
 		return fmt.Errorf("入口「%s」只允许直接转发，不能选择出口", in.Name)
 	}
-	if !lim.allows(out.ID) {
+	allowed := lim.allows(out.ID)
+	if out.OwnerID != 0 && in.SplitOutPolicy {
+		allowed = !lim.NoPersonal
+	}
+	if !allowed {
 		return fmt.Errorf("入口「%s」不允许使用出口「%s」", in.Name, out.Name)
 	}
 	if ids := parseIDs(out.InLimit); len(ids) > 0 && !containsID(ids, in.ID) {
@@ -155,11 +155,17 @@ func loadGroup(id uint) *DeviceGroup {
 	return g
 }
 
-// pathServedBy 判断设备组 id 是否承接这条链路的流量：是其中一跳，
+// 保存和下发分别校验，避免旧数据中的跨用户引用泄露备用组密钥或规则。
+func validFallback(primary, backup *DeviceGroup) bool {
+	return primary != nil && backup != nil && primary.Type == GroupOut && backup.Type == GroupOut &&
+		primary.ID != backup.ID && primary.FailoverGroupID == backup.ID && primary.OwnerID == backup.OwnerID
+}
+
+// pathServedBy 判断设备组是否承接这条链路的流量：是其中一跳，
 // 或者（withFailover 时）是其中某一跳的故障转移组。链式出口不使用故障转移组。
-func pathServedBy(path []*DeviceGroup, id uint, withFailover bool) bool {
+func pathServedBy(path []*DeviceGroup, g *DeviceGroup, withFailover bool) bool {
 	for _, p := range path {
-		if p.ID == id || (withFailover && p.FailoverGroupID == id) {
+		if p.ID == g.ID || (withFailover && validFallback(p, g)) {
 			return true
 		}
 	}

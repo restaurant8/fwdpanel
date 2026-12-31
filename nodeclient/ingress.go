@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
-	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"math/rand/v2"
 	"net"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,17 +16,20 @@ import (
 
 // ruleListener 是一条规则在入口上的监听（TCP、UDP 或两者；设置了 BIND_INBOUND 时每个 IP 各一份）。
 type ruleListener struct {
-	id      uint
-	port    int
-	proto   string
-	tlsMode int      // TLS 入站模式，变化时要重建监听
-	in      *ingress // 所属的入口，母规则用它查找子规则
-	lns     []net.Listener
-	pcs     []net.PacketConn
-	err     string // 最近一次监听失败的原因，成功为空
-	cfg     atomic.Pointer[ruleCfg]
-	rr      atomic.Uint64
-	active  atomic.Int64 // 当前连接数（含 UDP 会话）
+	id       uint
+	port     int
+	proto    string
+	tlsMode  int      // TLS 入站模式，变化时要重建监听
+	in       *ingress // 所属的入口，监听中断时通知其修复
+	lns      map[string]net.Listener
+	pcs      map[string]net.PacketConn
+	udpHosts []string
+	err      string // 最近一次监听失败的原因，成功为空
+	cfg      atomic.Pointer[ruleCfg]
+	rr       atomic.Uint64
+	loadMu   sync.Mutex
+	loads    map[string]int
+	active   atomic.Int64 // 当前连接数（含 UDP 会话）
 
 	mu     sync.Mutex
 	conns  map[io.Closer]struct{}
@@ -32,8 +37,16 @@ type ruleListener struct {
 }
 
 type ingress struct {
-	mu sync.Mutex
-	ls map[uint]*ruleListener
+	previous  *oldGeneration
+	accepting sync.WaitGroup
+	handling  atomic.Int64
+	udpLive   atomic.Int64
+	pause     atomic.Pointer[udpPause]
+	repair    chan struct{}
+	revPort   int
+	rev       net.Listener
+	mu        sync.Mutex
+	ls        map[uint]*ruleListener
 }
 
 func newIngress() *ingress { return &ingress{ls: map[uint]*ruleListener{}} }
@@ -45,13 +58,29 @@ func normProto(p string) string {
 	return "tcp"
 }
 
+// 旧面板仍可能下发已停用的共享 TLS 规则。先过滤，避免触发监听、探测或反向连接。
+func supportedRules(rules []ruleCfg) []ruleCfg {
+	invalid := func(r ruleCfg) bool { return r.TLS != nil && r.TLS.Mode != 1 }
+	if slices.ContainsFunc(rules, invalid) {
+		return slices.DeleteFunc(slices.Clone(rules), invalid)
+	}
+	return rules
+}
+
 // apply 让本机的监听与面板下发的规则保持一致。
 func (in *ingress) apply(rules []ruleCfg) {
+	rules = supportedRules(rules)
+	watchEgress(rules)
+	in.applyListeners(rules)
+}
+
+// 出口同步时只需清理入口监听，下一跳的状态由 egress.apply 更新。
+func (in *ingress) applyListeners(rules []ruleCfg) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	watchEgress(rules)
 	watchReverse(rules)
 	want := map[uint]*ruleCfg{}
+	var smart []string
 	for i := range rules {
 		rules[i].Proto = normProto(rules[i].Proto)
 		if tlsModeOf(&rules[i]) != 0 {
@@ -73,10 +102,27 @@ func (in *ingress) apply(rules []ruleCfg) {
 				conns: map[io.Closer]struct{}{}}
 			in.ls[id] = l
 		}
-		l.cfg.Store(c)
-		l.lims(c) // 把最新的限速值推给已有连接
+		var udpHosts []string
+		if c.SmartBind && c.Proto != "tcp" && len(env.bindInbound) == 0 {
+			if smart == nil {
+				smart = localUnicast()
+			}
+			udpHosts = smart
+		}
+		if !slices.Equal(l.udpHosts, udpHosts) {
+			for _, pc := range l.pcs {
+				pc.Close()
+			}
+			l.pcs = nil
+			l.udpHosts = udpHosts
+		}
+		// 发布独立的只读副本，让在途连接和新的规则更新共享同一组速率桶。
+		current := *c
+		current.limits = bindLimits(c)
+		l.cfg.Store(&current)
 		l.listen()
 	}
+	trimLimits(want)
 }
 
 func (in *ingress) statuses() map[uint]ruleStatus {
@@ -91,34 +137,73 @@ func (in *ingress) statuses() map[uint]ruleStatus {
 
 // lims 返回这条规则适用的限速器：用户级（该用户所有规则共享）和规则级。
 func (l *ruleListener) lims(cfg *ruleCfg) []*limPair {
-	return []*limPair{limiter("user", cfg.UserID, cfg.UserSpeed), limiter("rule", cfg.ID, cfg.RuleSpeed)}
+	if cfg.limits != nil {
+		return cfg.limits
+	}
+	return bindLimits(cfg)
 }
 
-// listen 打开监听。已经在监听就什么都不做；任何一个地址失败则全部撤掉，下次同步时重试。
-func (l *ruleListener) listen() {
-	if len(l.lns)+len(l.pcs) > 0 || l.tlsMode == 3 {
-		return // 已在监听；或者是 TLS 子规则，不监听端口，由母规则把连接分过来
+// 独立的 UDP 套接字将回包绑定在收到请求的本机地址。显式 BIND_INBOUND 优先。
+func localUnicast() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Printf("获取本机 IP 失败: %v", err)
+		return nil
 	}
+	var hosts []string
+	for _, a := range addrs {
+		ip, _, err := net.ParseCIDR(a.String())
+		if err == nil && (ip.IsGlobalUnicast() || ip.IsLoopback()) {
+			hosts = append(hosts, ip.String())
+		}
+	}
+	slices.Sort(hosts)
+	return slices.Compact(hosts)
+}
+
+// 同一条规则多个绑定地址共存。新地址里有冲突只回收本轮新建的套接字，保留其他监听和已有连接。
+func (l *ruleListener) listen() {
 	hosts := env.bindInbound
 	if len(hosts) == 0 {
 		hosts = []string{""}
 	}
-	var lns []net.Listener
-	var pcs []net.PacketConn
+	udpHosts := l.udpHosts
+	if len(udpHosts) == 0 {
+		udpHosts = hosts
+	}
+	needTCP := l.proto != "udp" && len(l.lns) < len(hosts)
+	needUDP := l.proto != "tcp" && len(l.pcs) < len(udpHosts)
+	if !needTCP && !needUDP {
+		l.err = ""
+		return
+	}
+	lns := map[string]net.Listener{}
+	pcs := map[string]net.PacketConn{}
 	var failed error
-	for _, h := range hosts {
-		addr := net.JoinHostPort(h, fmt.Sprint(l.port))
-		if l.proto != "udp" && failed == nil {
-			ln, err := net.Listen("tcp", addr)
-			if failed = err; err == nil {
-				lns = append(lns, ln)
+	if needTCP {
+		for _, h := range hosts {
+			if l.lns[h] != nil || lns[h] != nil {
+				continue
 			}
+			ln, err := l.in.previous.tcp(socketKey{l.id, h, l.port, "tcp"})
+			if err != nil {
+				failed = err
+				break
+			}
+			lns[h] = ln
 		}
-		if l.proto != "tcp" && failed == nil {
-			pc, err := net.ListenPacket("udp", addr)
-			if failed = err; err == nil {
-				pcs = append(pcs, pc)
+	}
+	if needUDP && failed == nil {
+		for _, h := range udpHosts {
+			if l.pcs[h] != nil || pcs[h] != nil {
+				continue
 			}
+			pc, err := l.in.previous.udp(socketKey{l.id, h, l.port, "udp"})
+			if err != nil {
+				failed = err
+				break
+			}
+			pcs[h] = pc
 		}
 	}
 	if failed != nil {
@@ -132,24 +217,65 @@ func (l *ruleListener) listen() {
 			log.Printf("规则 #%d 监听端口 %d 失败: %v", l.id, l.port, failed)
 		}
 		l.err = failed.Error()
+		notifyService(l.in.repair)
 		return
 	}
-	l.lns, l.pcs, l.err = lns, pcs, ""
+	l.err = ""
+	if l.lns == nil {
+		l.lns = map[string]net.Listener{}
+	}
+	if l.pcs == nil {
+		l.pcs = map[string]net.PacketConn{}
+	}
 	log.Printf("规则 #%d 开始监听端口 %d (%s)", l.id, l.port, l.proto)
-	for _, ln := range lns {
-		go func(ln net.Listener) {
+	for h, ln := range lns {
+		l.lns[h] = ln
+		generation := l.in.previous
+		l.in.accepting.Add(1)
+		go func() {
+			defer l.lostBinding(h, ln, nil)
+			defer l.in.accepting.Done()
+			generation.wait()
 			for {
 				c, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				go l.handle(c)
+				l.in.handling.Add(1)
+				go func() { defer l.in.handling.Add(-1); l.handle(c) }()
 			}
-		}(ln)
+		}()
 	}
-	for _, pc := range pcs {
-		go l.serveUDP(pc)
+	for h, pc := range pcs {
+		l.pcs[h] = pc
+		generation := l.in.previous
+		go func() {
+			generation.wait()
+			defer l.lostBinding(h, nil, pc)
+			l.serveUDP(pc.(*net.UDPConn))
+		}()
 	}
+}
+
+// 只有当前配置仍在使用的套接字意外退出才触发修复。删除、换端口或热更新均会替换引用。
+func (l *ruleListener) lostBinding(host string, ln net.Listener, pc net.PacketConn) {
+	l.in.mu.Lock()
+	defer l.in.mu.Unlock()
+	if l.in.ls[l.id] != l {
+		return
+	}
+	switch {
+	case ln != nil && l.lns[host] == ln:
+		ln.Close()
+		delete(l.lns, host)
+	case pc != nil && l.pcs[host] == pc:
+		pc.Close()
+		delete(l.pcs, host)
+	default:
+		return
+	}
+	l.err = "监听中断，等待重试"
+	notifyService(l.in.repair)
 }
 
 // close 停止监听并断开这条规则的所有现有连接。
@@ -205,42 +331,29 @@ func (l *ruleListener) handle(raw net.Conn) {
 			src = s
 		}
 	}
-	if cfg.TLS == nil || (cfg.TLS.Mode != 1 && cfg.TLS.Mode != 2) {
+	if cfg.TLS == nil {
 		l.forward(raw, raw, src)
 		return
 	}
 
-	// TLS 入站：先在入口完成握手，再决定由哪条规则转发
-	c, sni, err := tlsAccept(raw, cfg.TLS, func(sni string) *tlsCfg {
-		if cfg.TLS.Mode == 2 {
-			if child := l.in.childFor(l.port, sni); child != nil {
-				return child.cfg.Load().TLS
-			}
-		}
-		return nil
-	})
+	if cfg.Filter != nil && suffixMatch(cfg.Filter.BlockedProtocol, "tls") {
+		raw.Close()
+		return
+	}
+	c, sni, err := tlsAccept(raw, cfg.TLS)
 	if err != nil {
 		raw.Close()
 		return
 	}
-	target, t := l, cfg.TLS
-	if cfg.TLS.Mode == 2 {
-		// 母规则自己不转发，按 SNI 交给子规则
-		if target = l.in.childFor(l.port, sni); target == nil {
-			raw.Close()
-			return
-		}
-		t = target.cfg.Load().TLS
-		if !target.track(raw) {
-			return
-		}
-		defer target.untrack(raw)
-	}
-	if !t.allows(sni, c.ConnectionState().NegotiatedProtocol) {
+	if f := cfg.Filter; f != nil && !f.permitsHost(sni) {
 		raw.Close()
 		return
 	}
-	target.forward(c, raw, src)
+	if !cfg.TLS.allows(sni, c.ConnectionState().NegotiatedProtocol) {
+		raw.Close()
+		return
+	}
+	l.forward(c, raw, src)
 }
 
 // forward 按本规则的设置转发一条已经接受的连接。
@@ -255,13 +368,23 @@ func (l *ruleListener) forward(c, raw net.Conn, src string) {
 	}
 	defer release()
 
-	if cfg.Filter.active() {
-		if c, ok = screen(c, cfg.Filter); !ok {
+	filter := cfg.Filter
+	if filter != nil && cfg.TLS != nil {
+		// TLS 连接的域名已用握手中的 SNI 检查。保留内层的协议、路径和黑名单检查。
+		f := *filter
+		f.AllowedHost = nil
+		filter = &f
+	}
+	if filter.active() {
+		if c, ok = screen(c, filter, cfg.SendPP > 0); !ok {
 			raw.Close()
 			return
 		}
 	}
-	up, err := l.connect(cfg, src, raw.LocalAddr().String())
+	up, releaseTarget, err := l.connect(cfg, src, raw.LocalAddr().String())
+	if releaseTarget != nil {
+		defer releaseTarget()
+	}
 	if err != nil {
 		log.Printf("规则 #%d 连接失败: %v", l.id, err)
 		raw.Close()
@@ -272,6 +395,9 @@ func (l *ruleListener) forward(c, raw net.Conn, src string) {
 		return
 	}
 	defer l.untrack(up)
+	if cfg.TLS != nil {
+		up = filterResponse(up, cfg.TLS.Shape, ip)
+	}
 	relay(c, up, l.id, l.lims(cfg))
 }
 
@@ -305,12 +431,27 @@ func (l *ruleListener) admit(cfg *ruleCfg, ip string) (func(), bool) {
 }
 
 // targetOrder 按负载均衡策略给出本次连接尝试目标的顺序，前一个失败则换下一个。
-func (l *ruleListener) targetOrder(cfg *ruleCfg) []string {
+func (l *ruleListener) targetOrder(cfg *ruleCfg, ip string) []string {
 	n := len(cfg.Targets)
+	if n < 2 || cfg.LB == "failover" {
+		// 两种情况都按下发顺序只读遍历，无需为每个连接复制列表。
+		return cfg.Targets
+	}
 	out := make([]string, n)
 	copy(out, cfg.Targets)
 	switch cfg.LB {
-	case "failover": // 始终优先第一个
+	case "ip_hash":
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(ip))
+		start := int(h.Sum32() % uint32(n))
+		for i := range out {
+			out[i] = cfg.Targets[(start+i)%n]
+		}
+	case "least_load":
+		rand.Shuffle(n, func(i, j int) { out[i], out[j] = out[j], out[i] })
+		l.loadMu.Lock()
+		sort.SliceStable(out, func(i, j int) bool { return l.loads[out[i]] < l.loads[out[j]] })
+		l.loadMu.Unlock()
 	case "random":
 		rand.Shuffle(n, func(i, j int) { out[i], out[j] = out[j], out[i] })
 	default: // roundrobin
@@ -320,6 +461,27 @@ func (l *ruleListener) targetOrder(cfg *ruleCfg) []string {
 		}
 	}
 	return out
+}
+
+// TCP 连接与 UDP 会话都计入当前入口监听器的并发数，连接尝试也占用一个名额。
+func (l *ruleListener) reserveTarget(cfg *ruleCfg, target string) func() {
+	if cfg.LB != "least_load" {
+		return nil
+	}
+	l.loadMu.Lock()
+	if l.loads == nil {
+		l.loads = make(map[string]int)
+	}
+	l.loads[target]++
+	l.loadMu.Unlock()
+	return func() {
+		l.loadMu.Lock()
+		l.loads[target]--
+		if l.loads[target] == 0 {
+			delete(l.loads, target)
+		}
+		l.loadMu.Unlock()
+	}
 }
 
 // dialTarget 连接一个目标（直连或经隧道）。src 是客户端地址，dst 是客户端连到的本机地址，
@@ -332,6 +494,9 @@ func dialTarget(cfg *ruleCfg, target, src, dst string) (net.Conn, error) {
 				c.Close()
 			}
 		}
+		if err == nil && cfg.OriginTLS {
+			return originTLS(c, target, cfg.OriginName)
+		}
 		return c, err
 	}
 	h := tunnelHello{Rule: cfg.ID, Target: target, Net: "tcp"}
@@ -341,19 +506,35 @@ func dialTarget(cfg *ruleCfg, target, src, dst string) (net.Conn, error) {
 	return dialTunnel(cfg.Out, h)
 }
 
-func (l *ruleListener) connect(cfg *ruleCfg, src, dst string) (net.Conn, error) {
+func (l *ruleListener) connect(cfg *ruleCfg, src, dst string) (net.Conn, func(), error) {
+	if cfg.Out == nil && cfg.LB == "failover" && len(cfg.Targets) > 1 && !cfg.OriginTLS && cfg.SendPP == 0 {
+		c, err := connectStandby(cfg, dialOutContext, standbyDelay)
+		return c, nil, err
+	}
 	var lastErr error = errors.New("没有可用的目标")
-	for _, target := range l.targetOrder(cfg) {
+	ip, _, _ := net.SplitHostPort(src)
+	for _, target := range l.targetOrder(cfg, ip) {
+		check := cfg.Out == nil && cfg.LB == "failover" && len(cfg.Targets) > 1
+		if check && egressDown(target) {
+			continue
+		}
+		release := l.reserveTarget(cfg, target)
 		c, err := dialTarget(cfg, target, src, dst)
+		if check {
+			targetResult(target, err, cfg.MaxFail, cfg.FailTimeout)
+		}
 		if err == nil {
-			return c, nil
+			return c, release, nil
+		}
+		if release != nil {
+			release()
 		}
 		lastErr = err
 		if errors.Is(err, errNoEgress) {
 			break // 出口全挂了，换目标也没用
 		}
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 // diagResult 是「诊断」里一个目标的结果。

@@ -6,7 +6,16 @@ export const getToken = () => localStorage.getItem(TOKEN_KEY)
 export const setToken = (t: string | null) =>
   t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY)
 
-export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+export class ApiError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+// CSV 导出和 JSON 请求共用认证与错误处理，令牌不写入下载链接。
+export async function apiResponse(method: string, path: string, body?: unknown, signal?: AbortSignal) {
   const headers: Record<string, string> = {}
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
@@ -14,18 +23,24 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   const res = await fetch('/api/v1' + path, {
     method,
     headers,
+    signal,
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  const data = await res.json().catch(() => ({}))
   if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
     if (res.status === 401 && token) {
       setToken(null)
       window.location.hash = '#/login'
       window.location.reload()
     }
-    throw new Error((data && data.error) || `请求失败 (${res.status})`)
+    throw new ApiError(res.status, (data && data.error) || `请求失败 (${res.status})`)
   }
-  return data as T
+  return res
+}
+
+export async function api<T = any>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await apiResponse(method, path, body, signal)
+  return res.json().catch(() => ({})) as Promise<T>
 }
 
 // useKV 读写后端的一项 JSON 设置（站点设置、支付通道、套餐、兑换码等）。
@@ -47,6 +62,8 @@ export interface User {
   id: number
   username: string
   admin: boolean
+  allow_device?: boolean
+  has_egress?: boolean
   enabled: boolean
   traffic_limit: number
   traffic_used: number
@@ -78,12 +95,20 @@ export const isOutType = (t: GroupType) => t === 'out' || t === 'chain'
 
 // 普通用户能看到的设备组信息
 export interface Group {
+  blocked_protocol?: string[]
+  blocked_host?: string[]
+  allowed_host?: string[]
+  blocked_path?: string[]
+  tls_inbound_policy?: number
   id: number
   name: string
   type: GroupType
   ratio: number
   online: number
   direct_policy: number
+  personal: boolean
+  split_out_policy: boolean
+  no_personal: boolean
   allowed_out: number[]
   allowed_in: number[]
   block_udp: boolean
@@ -103,6 +128,7 @@ export interface AdminGroup {
   traffic_used: number
   note: string
   allow_groups: number[]
+  split_out_policy: boolean
   out_limit: string
   connect_addr: string
   port_range: string
@@ -130,6 +156,7 @@ export interface NamedGroup {
 export interface Rule {
   id: number
   user_id: number
+  group_name?: string
   username: string
   name: string
   in_group_id: number
@@ -146,11 +173,12 @@ export interface Rule {
   paused: boolean
   traffic_used: number
   tls: RuleTLS | null
+  tls_unsupported?: boolean
   status: 'unsynced' | 'ok' | 'failed' | 'paused'
   status_msg: string
 }
 
-// TLS 入站：0 未开启，1 独立规则，2 母规则，3 子规则
+// TLS 入站：0 未开启，1 独立规则
 export interface RuleTLS {
   mode: number
   sni?: string
@@ -159,11 +187,14 @@ export interface RuleTLS {
   alpn?: string[]
   cert?: string
   key?: string
-  share_port?: number
-  uid?: string
+  origin_tls?: boolean
+  origin_name?: string
+  shape?: number[]
 }
 
 export interface NodeStatus {
+  panel_sync_ms?: number
+  available?: { cpu: boolean; network: boolean; memory: boolean }
   os: string
   cpus: number
   cpu: number
@@ -174,10 +205,13 @@ export interface NodeStatus {
   disk_total: number
   net_rx: number
   net_tx: number
+  net_rx_total?: number
+  net_tx_total?: number
   uptime: number
 }
 
 export interface StatusNode {
+  ports?: Record<string, number>
   id: number
   name: string
   ip: string
@@ -187,6 +221,7 @@ export interface StatusNode {
   conns_tcp: number
   conns_udp: number
   weight: number
+  capacity_mbps?: number
   note: string
   online: boolean
   terminal: boolean
@@ -206,11 +241,19 @@ export interface StatusGroup {
 }
 
 export interface Site {
+  node_base_url?: string
+  node_mirrors?: string
+  node_overseas?: string
+  theme_policy?: number
+  bg_landscape?: string
+  bg_portrait?: string
+  register_captcha_policy?: number
   title: string
   allow_register: boolean
   notice: string
   version: string
   node_version: string
+  allow_looking_glass?: boolean
   allow_user_egress: boolean
   tg_enabled: boolean
   register_policy: number

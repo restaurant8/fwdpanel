@@ -1,0 +1,69 @@
+.incidents {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.inc-heading, .inc-title, .inc-controls, .inc-page {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.inc-heading { justify-content: space-between; padding: 16px 20px; }
+.inc-heading h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.inc-controls .ant-select { min-width: 0; width: 160px; }
+.inc-controls .ant-select + .ant-select { width: 112px; }
+.inc-list { margin: 0; padding: 0; list-style: none; }
+.inc-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 2fr) minmax(118px, .9fr) minmax(156px, 1.5fr) 164px auto;
+  gap: 12px 18px;
+  padding: 16px 20px;
+  align-items: center;
+  border-top: 1px solid var(--inc-line);
+}
+.inc-row:hover { background: var(--inc-row); }
+.inc-row .ant-tag { margin: 0; }
+.inc-row strong { font-weight: 600; }
+.inc-detail, .inc-note, .inc-times, .inc-name .anticon { color: var(--inc-caption); font-size: 13px; }
+.inc-row .inc-detail { margin-top: 4px; }
+.inc-name .inc-detail { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.inc-times > div { display: flex; gap: 6px; justify-content: space-between; }
+.inc-times time { white-space: nowrap; }
+.inc-row .inc-expired { margin-top: 0; justify-self: center; }
+.inc-loading, .inc-note, .inc-page { padding: 14px 20px; }
+.inc-note, .inc-page { border-top: 1px solid var(--inc-line); }
+.inc-page { justify-content: flex-end; }
+@container (max-width: 870px) {
+  .inc-row { grid-template-columns: minmax(0, 1fr) 164px auto; align-items: start; }
+  .inc-name { grid-column: span 2; }
+  .inc-status { text-align: right; }
+  .inc-row .ant-btn { justify-self: end; }
+}
+@container (max-width: 770px) {
+  .inc-title { width: 100%; }
+  .inc-heading .inc-period { margin-left: auto; }
+  .inc-controls { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) minmax(90px, .68fr) auto; gap: 8px; }
+  .inc-controls .ant-select, .inc-controls .ant-select + .ant-select { width: 100%; }
+}
+@container (max-width: 610px) {
+  .inc-heading, .inc-row, .inc-note, .inc-page { padding: 14px 16px; }
+  .inc-row { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
+  .inc-status, .inc-reason { grid-column: span 2; }
+  .inc-status { display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap; text-align: start; }
+  .inc-status .inc-detail { margin-top: 0; }
+  .inc-row .ant-btn { padding-inline: 0; }
+  .inc-times { max-width: 166px; font-size: 12px; }
+  .inc-page { justify-content: center; }
+}
+@container (max-width: 390px) {
+  .inc-heading .inc-period { width: 100%; }
+  .inc-period .ant-segmented-item { flex: 1; }
+}
+@container (max-width: 310px) {
+  .inc-controls { grid-template-columns: minmax(0, 1fr) auto; }
+  .inc-controls .ant-select:first-child { grid-column: span 2; }
+  .inc-times { grid-column: span 2; }
+  .inc-row .ant-btn, .inc-row .inc-expired { justify-self: start; }
+}

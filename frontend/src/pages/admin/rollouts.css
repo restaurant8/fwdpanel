@@ -1,0 +1,78 @@
+.rollouts .rh-stats { margin-bottom: 0; }
+.rollouts .rh-filters input::placeholder, .rollout-items .ant-select-selection-placeholder { color: var(--rh-caption); }
+.rollouts .rh-summary .rh-controls > .rh-caption { width: auto; }
+.rollouts .rh-stats strong { font-size: clamp(19px, 2.3cqw, 26px); }
+.rollouts .rh-stats > div:first-child { padding-inline-end: 12px; }
+.rollouts .rh-summary .ant-btn-link { padding-inline: 6px; }
+.rollouts .rh-filters { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 145px auto; }
+.rollout-actions { gap: 8px; }
+.rollout-actions + .rh-caption { font-size: 13px; }
+.rollouts details { margin-top: 6px; line-height: 1.8; }
+.rollouts summary { color: var(--rh-blue); width: fit-content; cursor: pointer; }
+.rollouts code { color: var(--rh-caption); background: var(--rh-tint); padding: 2px 4px; border-radius: 4px; }
+.rollout-selection {
+  background: var(--rollout-bg);
+  border-top: 1px solid var(--rh-line);
+  padding-block: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+}
+.rollout-selection strong { color: var(--rh-blue); }
+.rollout-selection .ant-alert { margin-top: 10px; }
+.rollout-targets .op-table .ant-checkbox-wrapper { align-items: center; }
+.rollout-targets .op-table td:first-child small { margin-inline-start: 24px; }
+.rollout-targets .op-table .ant-btn-link { padding-inline: 4px; }
+.rollout-targets .op-table tr:has(.ant-checkbox-checked) { background: var(--rollout-checked); }
+.rollout-targets .op-table tr:has(.ant-checkbox-checked) + tr:has(.ant-checkbox-checked) { border-color: var(--rollout-bg); }
+.rollout-plans .op-head > .ant-select { width: 340px; max-width: 100%; }
+.rollout-progress { border-top: 1px solid var(--rh-line); }
+.rollout-counts { margin: 14px 0 2px; display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 13px; }
+.rollout-progress .ant-progress { margin-bottom: 10px; }
+.rollout-items { margin-top: 16px; }
+.rollout-items .ant-select { width: 132px; }
+.rollout-dialog .ant-modal-content { overflow-wrap: anywhere; }
+.rollout-dialog .ant-typography { font-size: 13px; }
+.rollout-review { margin-top: 14px; }
+.rollout-batch { display: flex; gap: 10px; padding-block: 9px; }
+.rollout-batch + .rollout-batch { border-top: 1px solid #80808030; }
+.rollout-batch b { flex: 0 0 72px; font-weight: 500; }
+.rollout-batch > div { flex: 1; }
+.rollout-batch > div > div { display: flex; flex-wrap: wrap; gap: 1px 8px; justify-content: space-between; }
+.rollout-batch > div > div + div { margin-top: 6px; }
+@container (max-width: 660px) {
+  .rollouts .rh-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rollouts .rh-filters > .ant-input-affix-wrapper { grid-column: 1 / -1; }
+  .rollout-actions .ant-btn { flex: auto; padding-inline: 10px; }
+  .rollout-selection { padding-block: 10px; }
+  .rollout-selection .rh-inline { font-size: 13px; }
+  .rollout-selection .ant-alert { flex-wrap: wrap; gap: 6px; padding-inline: 10px; }
+  .rollout-selection .ant-alert-action { margin-inline-start: auto; }
+  .rollout-targets .op-table tr td:first-child { grid-column: 1 / -1; }
+  .rollout-items .rh-controls { flex: 1 0 100%; }
+  .rollout-items .ant-select { flex: 1; min-width: 100px; }
+}
+@container (max-width: 485px) {
+  .rollouts .rh-filters .ant-select:nth-child(2) { grid-column: auto; }
+  .rollouts .rh-filters .ant-btn-link { margin-block: -5px; justify-self: start; }
+  .rollouts .rollout-reset:disabled { display: none; }
+  .rollouts .rh-summary .rh-stats { margin-block: 10px 0; }
+  .rollouts .rh-summary .rh-controls { gap: 4px 8px; }
+  .rollouts .rh-filters { margin-top: 10px; }
+  .rollout-actions { gap: 6px; }
+  .rollout-actions .ant-btn { padding-inline: 7px; }
+  .rollout-selection .rh-heading > .ant-btn-primary { width: 100%; }
+  .rollout-selection .ant-btn-default { padding-inline: 8px; }
+  .rollout-targets .op-table tr td:nth-child(4) { grid-column: 1 / -1; display: flex; gap: 6px 12px; flex-wrap: wrap; }
+}
+@media (max-height: 560px) {
+  .rollout-selection { position: static; }
+}
+@media (max-width: 560px) {
+  .rollout-dialog .ant-alert { padding: 10px; }
+  .rollout-dialog .ant-alert-icon { margin-inline-end: 8px; font-size: 19px; }
+  .rollout-dialog .ant-alert-description { font-size: 13px; }
+  .rollout-dialog .ant-alert .ant-alert-message { margin-bottom: 4px; font-size: 14px; }
+  .rollout-batch b { flex-basis: 54px; font-size: 13px; }
+  .rollout-batch > div > div { flex-direction: column; }
+}

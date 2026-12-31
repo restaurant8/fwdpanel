@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
-import { Alert, App as AntApp, Button, Card, Col, Empty, Popconfirm, Row, Space, Statistic, Tag } from 'antd'
+import { Alert, App as AntApp, Button, Card, Col, Popconfirm, Row, Space, Statistic, Tag } from 'antd'
 import { api } from '../../api'
 import { GIB } from '../../util'
 
 interface Rank { name: string; bytes: number }
 interface Stats {
+  traffic_queue: { enabled: boolean; pending: number; active: number; failed: number }
   users: number; today_bytes: number; yesterday_bytes: number
   recharge_today: number; recharge_yesterday: number; recharge_month: number; recharge_last_month: number
   user_rank_today: Rank[]; user_rank_yesterday: Rank[]; node_rank_today: Rank[]; node_rank_yesterday: Rank[]
@@ -12,18 +13,13 @@ interface Stats {
 
 interface UpdateInfo { current: string; latest: string; has_update: boolean; unsupported: string; error?: string; url?: string }
 
-// 版本与在线升级：面板自己从 GitHub 下载新版本并重启，然后可以把节点也一起升级
+// 面板升级和节点滚动升级单独确认。
 function VersionCard() {
   const { message } = AntApp.useApp()
   const [info, setInfo] = useState<UpdateInfo | null>(null)
   const [busy, setBusy] = useState('')
-  const [outdated, setOutdated] = useState(0)
   const load = (refresh = false) => {
     api<UpdateInfo>('GET', '/admin/update' + (refresh ? '?refresh=1' : '')).then(setInfo, () => {})
-    Promise.all([api<{ node_version: string }>('GET', '/site'), api<{ version: string; online: boolean }[]>('GET', '/admin/nodes')]).then(
-      ([site, nodes]) => setOutdated(nodes.filter((n) => n.online && n.version !== site.node_version).length),
-      () => {},
-    )
   }
   useEffect(() => load(), [])
   const upgrade = async () => {
@@ -47,14 +43,6 @@ function VersionCard() {
     }
     setBusy('')
   }
-  const upgradeNodes = () =>
-    api<{ sent: number; offline: number }>('POST', '/admin/nodes/upgrade_all').then(
-      (r) => {
-        message.success(`已向 ${r.sent} 个节点下发升级` + (r.offline ? `，${r.offline} 个不在线的节点没有升级` : ''))
-        setTimeout(load, 8000)
-      },
-      (e) => message.error(String(e.message || e)),
-    )
   return (
     <Card title="版本" style={{ marginBottom: 16 }}>
       <Space wrap size="middle">
@@ -67,11 +55,7 @@ function VersionCard() {
         )}
         {info && !info.has_update && !info.error && info.latest && <span style={{ color: '#888' }}>已是最新版本</span>}
         <Button onClick={() => load(true)} disabled={!!busy}>检查更新</Button>
-        {outdated > 0 && (
-          <Popconfirm title={`让 ${outdated} 个版本落后的在线节点升级？节点原地重启，转发约 2 秒内恢复。`} onConfirm={upgradeNodes}>
-            <Button>升级全部节点（{outdated}）</Button>
-          </Popconfirm>
-        )}
+        <Button href="#/admin/rollouts?action=upgrade">节点滚动升级</Button>
         {info?.url && info.has_update && <a href={info.url} target="_blank" rel="noreferrer">更新说明</a>}
       </Space>
       {info?.error && <Alert style={{ marginTop: 12 }} type="warning" showIcon message={`检查更新失败：${info.error}`} />}
@@ -84,7 +68,7 @@ const colors = ['#5b8ff9', '#5ad8a6', '#5d7092', '#f6bd16', '#e8684a', '#6dc8ec'
 
 // 横向条形图：每行一个名字，带 0 到最大值的刻度
 function RankChart({ rows }: { rows: Rank[] }) {
-  if (!rows.length) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />
+  if (!rows.length) return null
   const gb = rows.map((r) => r.bytes / GIB)
   const rawMax = Math.max(...gb, 0.001)
   const step = Math.pow(10, Math.floor(Math.log10(rawMax))) * (rawMax / Math.pow(10, Math.floor(Math.log10(rawMax))) > 5 ? 1 : 0.5)
@@ -115,22 +99,24 @@ function RankChart({ rows }: { rows: Rank[] }) {
 export default function AdminMain() {
   const [s, setS] = useState<Stats | null>(null)
   useEffect(() => {
-    api<Stats>('GET', '/admin/stats').then(setS).catch(() => {})
+    const refresh = () => api<Stats>('GET', '/admin/stats').then(setS).catch(() => {})
+    refresh()
+    const timer = setInterval(refresh, 10000)
+    return () => clearInterval(timer)
   }, [])
   const stat = (title: string, value: string | number, suffix?: string) => (
     <Col xs={24} md={12}>
-      <Card><Statistic title={title} value={value} suffix={suffix} /></Card>
+      <Card styles={{body:{paddingBlock:23}}}><Statistic title={title} value={value} suffix={suffix} /></Card>
     </Col>
   )
   const gib = (n?: number) => ((n ?? 0) / GIB).toFixed(2)
   const chart = (title: string, rows?: Rank[]) => (
     <Col xs={24} md={12}>
-      <Card title={title}>{s && <RankChart rows={rows ?? []} />}</Card>
+      <Card title={title} styles={{body: rows?.length ? undefined : {paddingBlock:14}}}>{s && <RankChart rows={rows ?? []} />}</Card>
     </Col>
   )
   return (
     <>
-      <VersionCard />
       <Card title="数据一览">
         <Row gutter={[16, 16]}>
           {stat('今日充值', (s?.recharge_today ?? 0).toFixed(2), 'CNY')}
@@ -140,7 +126,7 @@ export default function AdminMain() {
           {stat('今日单向流量', gib(s?.today_bytes), 'GiB')}
           {stat('昨日单向流量', gib(s?.yesterday_bytes), 'GiB')}
           {stat('总用户', s?.users ?? 0)}
-          {stat('队列情况', 'T: 0, S: 0')}
+          {stat('队列情况', !s?.traffic_queue ? '—' : s.traffic_queue.enabled ? `待写入 ${s.traffic_queue.pending} · 处理中 ${s.traffic_queue.active} · 失败 ${s.traffic_queue.failed}` : '同步写入')}
         </Row>
       </Card>
       <Row gutter={[16, 16]}>
@@ -149,6 +135,7 @@ export default function AdminMain() {
         {chart('今日节点流量排行', s?.node_rank_today)}
         {chart('昨日节点流量排行', s?.node_rank_yesterday)}
       </Row>
+      <VersionCard />
     </>
   )
 }

@@ -1,13 +1,13 @@
+import { Reorder } from '../../components/Reorder'
 import { useState } from 'react'
 import { App as AntApp, Button, Card, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table } from 'antd'
-import { DeleteOutlined, EditOutlined, FileAddOutlined, HolderOutlined, UploadOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, FileAddOutlined, UploadOutlined } from '@ant-design/icons'
 import { Plan, planTypeLabel, planTypes, useKV } from '../../api'
 import { copyText, errMsg } from '../../util'
 import { Field } from '../../components/ui'
 
 const blank: Plan = { id: 0, name: '', hidden: false, price: 0, type: '月付', duration: 1, group_id: 1, traffic_gb: 0, max_rules: 0, speed: 0, ip_limit: 0, conn_limit: 0, desc: '' }
 
-// 套餐只保存并在商城里展示，购买没有接入实际业务。
 export default function AdminPlans() {
   const { message } = AntApp.useApp()
   const kv = useKV<Plan[]>('plans', [])
@@ -36,7 +36,7 @@ export default function AdminPlans() {
       <Table
         rowKey="id" pagination={false} dataSource={kv.value} loading={!kv.loaded} scroll={{ x: 'max-content' }}
         columns={[
-          { title: '排序', render: () => <HolderOutlined style={{ cursor: 'grab', color: '#999' }} /> },
+          { title: '排序', render: (_, row) => <Reorder name="plans" rows={kv.value} row={row} onMove={persist} /> },
           { title: '名称', render: (_, p) => `${p.name} (#${p.id})` },
           { title: '类型', render: (_, p) => planTypeLabel(p) },
           { title: '分配用户组', dataIndex: 'group_id' },

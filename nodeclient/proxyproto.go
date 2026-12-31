@@ -86,6 +86,14 @@ func joinHostPort(host, port string) string {
 	return host + ":" + port
 }
 
+func udpProxyHeader(src, dst string) []byte {
+	h := ppHeader(2, src, dst)
+	if h[12] == 0x21 {
+		h[13] = (h[13] & 0xf0) | 2
+	} // DGRAM，保留 IPv4 或 IPv6 地址族
+	return h
+}
+
 // ppHeader 生成要发给目标的 Proxy Protocol 头。ver 为 1 或 2；
 // src 是客户端地址，dst 是客户端连到的入口地址。地址解析不了时发送"未知来源"的头。
 func ppHeader(ver int, src, dst string) []byte {

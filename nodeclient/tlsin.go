@@ -10,8 +10,9 @@ import (
 )
 
 // TLS 入站：入口自己完成 TLS 握手，把里面的明文流量按规则转发。
-// 模式与面板一致：1 独立规则，2 母规则（按 SNI 分给子规则），3 子规则（不监听端口）。
+// 仅支持模式 1（独立 TLS 端口）。
 type tlsCfg struct {
+	Shape          []int    `json:"shape"`
 	Mode           int      `json:"mode"`
 	SNIs           []string `json:"snis"`
 	EmptySNI       bool     `json:"empty_sni"`
@@ -19,7 +20,6 @@ type tlsCfg struct {
 	ALPN           []string `json:"alpn"`
 	Cert           string   `json:"cert"`
 	Key            string   `json:"key"`
-	SharePort      int      `json:"share_port"`
 	RejectEmptySNI bool     `json:"reject_empty_sni"`
 }
 
@@ -60,24 +60,13 @@ func certFor(t *tlsCfg) *tls.Certificate {
 	return defaultCert
 }
 
-var errTLSRejected = errors.New("TLS 入站: 连接不符合规则的 SNI/ALPN 要求")
-
-// tlsAccept 在 raw 上完成服务端握手。pick 按 SNI 返回要用的规则设置（母规则用它找到子规则）。
-func tlsAccept(raw net.Conn, own *tlsCfg, pick func(sni string) *tlsCfg) (*tls.Conn, string, error) {
-	conf := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			t := pick(strings.ToLower(h.ServerName))
-			if t == nil {
-				t = own
-			}
-			cert := certFor(t)
-			if cert == nil {
-				return nil, errors.New("没有可用的证书")
-			}
-			return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{*cert}, NextProtos: t.ALPN}, nil
-		},
+// tlsAccept 使用当前端口自己的证书与 ALPN，握手后再校验 SNI。
+func tlsAccept(raw net.Conn, own *tlsCfg) (*tls.Conn, string, error) {
+	cert := certFor(own)
+	if cert == nil {
+		return nil, "", errors.New("没有可用的证书")
 	}
+	conf := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{*cert}, NextProtos: own.ALPN}
 	c := tls.Server(raw, conf)
 	raw.SetDeadline(time.Now().Add(10 * time.Second))
 	err := c.Handshake()
@@ -90,29 +79,14 @@ func tlsAccept(raw net.Conn, own *tlsCfg, pick func(sni string) *tlsCfg) (*tls.C
 
 // allows 判断握手结果是否满足这条规则的 SNI / ALPN 要求。
 func (t *tlsCfg) allows(sni, alpn string) bool {
-	if len(t.ALPN) > 0 && alpn == "" {
+	if t.Mode != 1 || (len(t.ALPN) > 0 && alpn == "") {
 		return false // 规则要求 ALPN，客户端没有提供
 	}
 	if sni == "" {
-		return t.Mode == 1 && t.EmptySNI && !t.RejectEmptySNI
+		return t.EmptySNI && !t.RejectEmptySNI
 	}
-	if t.Mode == 1 && t.EmptySNI {
+	if t.EmptySNI {
 		return !t.ForceEmptySNI
 	}
 	return t.hasSNI(sni)
-}
-
-// childFor 找到引用了 port 这个母规则端口、并且 SNI 匹配的子规则。
-func (in *ingress) childFor(port int, sni string) *ruleListener {
-	if sni == "" {
-		return nil
-	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	for _, l := range in.ls {
-		if c := l.cfg.Load(); c != nil && c.TLS != nil && c.TLS.Mode == 3 && c.TLS.SharePort == port && c.TLS.hasSNI(sni) {
-			return l
-		}
-	}
-	return nil
 }

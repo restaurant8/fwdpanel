@@ -1,0 +1,12 @@
+services:
+  panel:
+    build:
+      context: ./release
+      dockerfile: ../deploy/panel.Dockerfile
+      args:
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PANEL_PORT:-8080}:8080"
+    volumes:
+      - "${PANEL_DATA:-./deploy/data}:/opt/backend"

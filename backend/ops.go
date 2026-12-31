@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +20,7 @@ import (
 )
 
 var allModels = []any{&User{}, &UserGroup{}, &DeviceGroup{}, &Node{}, &Rule{}, &RuleGroup{}, &KV{},
-	&GroupTrafficDaily{}, &Session{}, &TrafficDaily{}, &Order{}, &NodeUninstall{}}
+	&GroupTrafficDaily{}, &Session{}, &TrafficDaily{}, &TrafficReceipt{}, &Order{}, &NodeUninstall{}, &HistoryStream{}, &HistoryPoint{}, &Incident{}, &ScheduleDecision{}, &OperationState{}, &OperationEvent{}, &QualityReport{}, &ServicePolicy{}, &ServiceJob{}, &RolloutPlan{}, &RolloutItem{}}
 
 // openDB 按连接串打开数据库：
 //
@@ -25,18 +28,26 @@ var allModels = []any{&User{}, &UserGroup{}, &DeviceGroup{}, &Node{}, &Rule{}, &
 //	mysql://用户:密码@tcp(127.0.0.1:3306)/库名?charset=utf8mb4&parseTime=true
 //	postgres://host=localhost user=x password=x dbname=x port=5432 sslmode=disable
 func openDB(dsn string) (*gorm.DB, error) {
-	cfg := &gorm.Config{Logger: logger.New(log.Default(),
-		logger.Config{LogLevel: logger.Warn, IgnoreRecordNotFoundError: true, SlowThreshold: time.Second})}
-	switch {
-	case strings.HasPrefix(dsn, "mysql://"):
-		return gorm.Open(mysql.Open(strings.TrimPrefix(dsn, "mysql://")), cfg)
-	case strings.HasPrefix(dsn, "postgres://"):
-		rest := strings.TrimPrefix(dsn, "postgres://")
-		if !strings.Contains(rest, "host=") {
-			rest = dsn // 标准的 postgres://user:pass@host/db 形式
+	sqlLog := logger.New(log.Default(), logger.Config{
+		LogLevel: logger.Warn, IgnoreRecordNotFoundError: true, SlowThreshold: time.Second, ParameterizedQueries: true,
+	})
+	if !isSQLite(dsn) {
+		var driver gorm.Dialector
+		if strings.HasPrefix(dsn, "mysql://") {
+			driver = mysql.Open(strings.TrimPrefix(dsn, "mysql://"))
+		} else {
+			driver = postgres.Open(postgresDSN(dsn))
 		}
-		return gorm.Open(postgres.Open(rest), cfg)
+		// Malformed connection strings can be included verbatim in both
+		// GORM's initialization log and the error returned by the driver.
+		d, err := gorm.Open(driver, &gorm.Config{Logger: logger.Discard})
+		if err != nil {
+			return nil, fmt.Errorf("无法连接 %s，请检查连接串、网络、证书及数据库权限", driver.Name())
+		}
+		d.Logger = sqlLog
+		return d, nil
 	}
+	cfg := &gorm.Config{Logger: sqlLog}
 	d, err := gorm.Open(sqlite.Open(sqlitePath(dsn)+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"), cfg)
 	if err == nil {
 		if sqlDB, e := d.DB(); e == nil {
@@ -46,6 +57,14 @@ func openDB(dsn string) (*gorm.DB, error) {
 	return d, err
 }
 
+func postgresDSN(dsn string) string {
+	rest := strings.TrimPrefix(dsn, "postgres://")
+	if strings.HasPrefix(rest, "host=") || strings.Contains(rest, " host=") {
+		return rest
+	}
+	return dsn
+}
+
 func sqlitePath(dsn string) string { return strings.TrimPrefix(dsn, "sqlite3://") }
 func isSQLite(dsn string) bool {
 	return !strings.HasPrefix(dsn, "mysql://") && !strings.HasPrefix(dsn, "postgres://")
@@ -53,51 +72,105 @@ func isSQLite(dsn string) bool {
 
 // ---------- 命令行工具 ----------
 
-// cliResetPassword 给指定用户换一个随机密码并打印出来。
-func cliResetPassword(username string) {
-	var u User
-	if db.First(&u, "username = ?", username).Error != nil {
-		log.Fatalf("用户 %s 不存在", username)
+func cliRenameUser(oldName, newName string) error {
+	if oldName == newName || !usernameRe.MatchString(newName) {
+		return fmt.Errorf("请输入有效的新用户名")
 	}
-	pw := randHex(8)
-	db.Model(&u).Update("password_hash", hashPassword(pw))
-	db.Delete(&Session{}, "user_id = ?", u.ID)
-	fmt.Printf("用户 %s 的新密码: %s\n", username, pw)
+	return db.Transaction(func(tx *gorm.DB) error {
+		var u User
+		if err := tx.Where("username=?", oldName).First(&u).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&u).Update("username", newName).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id=?", u.ID).Delete(&Session{}).Error
+	})
 }
 
-// cliClean：1 清理失效规则（设备组已不存在），2 清理已过期且没有规则的普通用户。
-func cliClean(kind int) {
-	n := 0
+// 密码和会话在同一事务中变更，只在成功提交后输出新密码。
+func cliResetPassword(username string) (string, error) {
+	pw := randHex(12)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var user User
+		err := tx.Where("username = ?", username).First(&user).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("用户 %s 不存在", username)
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&user).Update("password_hash", hashPassword(pw)).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ?", user.ID).Delete(&Session{}).Error
+	})
+	if err != nil {
+		return "", err
+	}
+	return pw, nil
+}
+
+// 命令行清理永不删除用户。清理过期账号仅在管理页单独确认。
+func cliClean(kind int, preview bool) (int64, error) {
+	var q *gorm.DB
 	switch kind {
 	case 1:
-		var rules []Rule
-		db.Find(&rules)
-		for _, r := range rules {
-			if loadGroup(r.InGroupID) == nil || (r.OutGroupID != 0 && loadGroup(r.OutGroupID) == nil) {
-				db.Delete(&r)
-				n++
-			}
-		}
+		q = db.Model(&Rule{}).Where("in_group_id NOT IN (?) OR (out_group_id <> 0 AND out_group_id NOT IN (?))", db.Model(&DeviceGroup{}).Select("id"), db.Model(&DeviceGroup{}).Select("id"))
 	case 2:
-		var users []User
-		db.Where("admin = ? AND expire_at IS NOT NULL AND expire_at < ?", false, time.Now()).Find(&users)
-		for _, u := range users {
-			var c int64
-			if db.Model(&Rule{}).Where("user_id = ?", u.ID).Count(&c); c == 0 {
-				db.Delete(&Session{}, "user_id = ?", u.ID)
-				db.Delete(&u)
-				n++
-			}
-		}
+		q = db.Model(&Node{}).Where("panel_weight <> ?", 0)
 	default:
-		log.Fatal("-clean 的取值: 1 清理失效规则，2 清理无效用户")
+		return 0, fmt.Errorf("-clean 的取值为 1 清理失效规则，2 清理面板权重")
 	}
-	fmt.Printf("已清理 %d 项\n", n)
+	if preview {
+		var n int64
+		err := q.Count(&n).Error
+		return n, err
+	}
+	if kind == 2 {
+		q = q.Update("panel_weight", 0)
+	} else {
+		q = q.Delete(&Rule{})
+	}
+	return q.RowsAffected, q.Error
 }
 
-func copyTable[T any](dst *gorm.DB) error {
+// 同名表可能属于别的程序。官方测试库的 users、forward_rules 与本项目不兼容。
+func checkDatabaseLayout(conn *gorm.DB) error {
+	m := conn.Migrator()
+	if m.HasTable("forward_rules") && m.HasTable("kvs") && m.HasTable("users") && m.HasColumn("users", "password") {
+		return fmt.Errorf("检测到其他面板的数据库结构，请给 fwdpanel 指定独立数据库。已取消迁移")
+	}
+	return nil
+}
+
+func sameDatabase(src, dst string) bool {
+	if src == dst {
+		return true
+	}
+	if !isSQLite(src) || !isSQLite(dst) {
+		return false
+	}
+	abs := func(dsn string) string {
+		p, _, _ := strings.Cut(strings.TrimPrefix(sqlitePath(dsn), "file:"), "?")
+		a, err := filepath.Abs(p)
+		if err != nil {
+			return p
+		}
+		return a
+	}
+	a, b := abs(src), abs(dst)
+	if a == b {
+		return true
+	}
+	f1, err1 := os.Stat(a)
+	f2, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(f1, f2)
+}
+
+func copyTable[T any](src, dst *gorm.DB) error {
 	var rows []T
-	if err := db.Find(&rows).Error; err != nil {
+	if err := src.Find(&rows).Error; err != nil {
 		return err
 	}
 	if err := dst.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(new(T)).Error; err != nil {
@@ -109,36 +182,85 @@ func copyTable[T any](dst *gorm.DB) error {
 	return dst.CreateInBatches(rows, 200).Error
 }
 
-// cliCopyDatabase 把当前数据库的全部数据复制到另一个数据库（目标库里的同名表会被清空覆盖）。
-func cliCopyDatabase(dsn string) {
+// 监控表按主键分批复制，避免将长期采样一次性载入内存。
+func copyMonitorTable[T any](src, dst *gorm.DB) error {
+	if err := dst.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(new(T)).Error; err != nil {
+		return err
+	}
+	var batch []T
+	return src.FindInBatches(&batch, 200, func(_ *gorm.DB, _ int) error {
+		return dst.CreateInBatches(&batch, 100).Error
+	}).Error
+}
+
+// 同名业务表在一个目标事务中覆盖。登录会话和挂起的卸载操作不能跨实例沿用。
+func cliCopyDatabase(source, dsn string) error {
+	if sameDatabase(source, dsn) {
+		return errors.New("源数据库和目标数据库相同，已取消复制")
+	}
 	dst, err := openDB(dsn)
 	if err != nil {
-		log.Fatalf("打开目标数据库失败: %v", err)
+		return fmt.Errorf("打开目标数据库失败: %w", err)
+	}
+	sqlDB, err := dst.DB()
+	if err != nil {
+		return err
+	}
+	defer sqlDB.Close()
+	if managed, e := haManaged(dst); e != nil || managed {
+		return errors.New("无法确认目标库为独立数据库，禁止向高可用集群覆盖数据")
+	}
+	if err := checkDatabaseLayout(dst); err != nil {
+		return err
 	}
 	if err := dst.AutoMigrate(allModels...); err != nil {
-		log.Fatalf("在目标数据库建表失败: %v", err)
+		return fmt.Errorf("在目标数据库建表失败: %w", err)
 	}
 	steps := []struct {
 		name string
-		run  func(*gorm.DB) error
+		run  func(*gorm.DB, *gorm.DB) error
 	}{
 		{"用户", copyTable[User]}, {"用户组", copyTable[UserGroup]}, {"设备组", copyTable[DeviceGroup]},
 		{"节点", copyTable[Node]}, {"规则", copyTable[Rule]}, {"规则分组", copyTable[RuleGroup]},
 		{"设置", copyTable[KV]}, {"订单", copyTable[Order]}, {"设备组流量", copyTable[GroupTrafficDaily]}, {"用户流量", copyTable[TrafficDaily]},
+		{"监控序列", copyMonitorTable[HistoryStream]}, {"监控历史", copyMonitorTable[HistoryPoint]}, {"故障事件", copyMonitorTable[Incident]}, {"调度决策", copyMonitorTable[ScheduleDecision]},
+		{"运维状态", copyMonitorTable[OperationState]}, {"运维动作", copyMonitorTable[OperationEvent]}, {"质量日报", copyMonitorTable[QualityReport]},
+		{"节点自愈策略", copyMonitorTable[ServicePolicy]}, {"节点运维任务", copyMonitorTable[ServiceJob]},
+		{"节点批次计划", copyMonitorTable[RolloutPlan]}, {"批次节点明细", copyMonitorTable[RolloutItem]},
+		{"流量回执", copyTable[TrafficReceipt]},
 	}
-	for _, s := range steps {
-		if err := s.run(dst); err != nil {
-			log.Fatalf("复制「%s」失败: %v", s.name, err)
-		}
-		fmt.Printf("已复制: %s\n", s.name)
+	err = db.Transaction(func(src *gorm.DB) error {
+		return dst.Transaction(func(tx *gorm.DB) error {
+			for _, task := range steps {
+				if err := task.run(src, tx); err != nil {
+					return fmt.Errorf("复制「%s」失败: %w", task.name, err)
+				}
+			}
+			// 两个实例不能各自把同一批未执行的任务下发一次。
+			now := time.Now().Unix()
+			if err := tx.Model(&RolloutPlan{}).Where("state = ?", "running").Updates(map[string]any{"state": "paused", "paused_at": now, "updated_at": now, "message": "数据库迁移后已暂停，请核对节点状态并手动继续"}).Error; err != nil {
+				return err
+			}
+			for _, stale := range []any{&Session{}, &NodeUninstall{}} {
+				if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(stale).Error; err != nil {
+					return err
+				}
+			}
+			if tx.Dialector.Name() == "postgres" {
+				for _, table := range []string{"users", "user_groups", "device_groups", "nodes", "rules", "rule_groups", "orders", "history_streams", "history_points", "incidents", "schedule_decisions", "operation_states", "operation_events", "quality_reports", "service_jobs", "rollout_plans", "rollout_items"} {
+					if err := tx.Exec(fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s','id'), COALESCE(MAX(id),1), COUNT(*)>0) FROM %s`, table, table)).Error; err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return err
 	}
-	if dst.Dialector.Name() == "postgres" {
-		// 数据是带着原来的 ID 写进去的，PostgreSQL 的自增序号不会跟着走，要手动拨到最大值之后
-		for _, t := range []string{"users", "user_groups", "device_groups", "nodes", "rules", "rule_groups", "orders"} {
-			dst.Exec(fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s','id'), COALESCE((SELECT MAX(id) FROM %s), 1))`, t, t))
-		}
-	}
-	fmt.Println("完成。登录会话没有复制，用户需要重新登录。")
+	fmt.Println("复制完成。目标库原有会话与卸载任务已清除，运行中的批量计划已暂停，用户需要重新登录。")
+	return nil
 }
 
 // ---------- 频率限制 ----------

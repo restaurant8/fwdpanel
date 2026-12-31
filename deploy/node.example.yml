@@ -1,0 +1,4 @@
+# Use the HTTPS address and device group token from your own panel.
+base-url: "https://panel.example.com"
+token: "REPLACE_WITH_GROUP_TOKEN"
+is-outbound: false

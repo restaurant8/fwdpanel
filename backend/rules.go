@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
-var lbModes = map[string]bool{"roundrobin": true, "random": true, "failover": true}
+var lbModes = map[string]bool{"roundrobin": true, "random": true, "failover": true, "ip_hash": true, "least_load": true}
 
 // 规则同步状态只保存在内存里：规则 ID -> 节点 ID -> 该节点最近一次上报。
 type nodeRuleStatus struct {
@@ -66,6 +67,7 @@ type ruleDTO struct {
 	Username  string `json:"username"`
 	Status    string `json:"status"`
 	StatusMsg string `json:"status_msg"`
+	GroupName string `json:"group_name,omitempty"`
 }
 
 type ruleReq struct {
@@ -82,6 +84,8 @@ type ruleReq struct {
 	ConnLimit  int      `json:"conn_limit"`
 	SpeedLimit int64    `json:"speed_limit"`
 	GroupID    uint     `json:"group_id"`
+	GroupName  string   `json:"group_name,omitempty"`
+	NeedsKey   bool     `json:"requires_tls_key,omitempty"`
 	TLS        *ruleTLS `json:"tls"`
 }
 
@@ -128,8 +132,16 @@ func randomPort(in *DeviceGroup) (int, error) {
 	return 0, fmt.Errorf("无法在入口的端口范围内分配空闲端口")
 }
 
+const unsupportedTLSMessage = "旧版或无效 TLS 配置已停用，请改为独立 TLS 入站或删除这条规则"
+
 // applyRuleReq 校验请求并写入 rule（不保存）。
 func applyRuleReq(r *Rule, req *ruleReq) error {
+	if r.TLSUnsupported && (req.TLS == nil || req.TLS.Mode != tlsStandalone) {
+		return fmt.Errorf("%s", unsupportedTLSMessage)
+	}
+	if req.NeedsKey {
+		return fmt.Errorf("请补齐导出时省略的 TLS 证书和私钥")
+	}
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" || len(req.Name) > 64 {
 		return fmt.Errorf("规则名称需为 1-64 个字符")
@@ -158,11 +170,11 @@ func applyRuleReq(r *Rule, req *ruleReq) error {
 	if req.SpeedLimit < 0 || req.IPLimit < 0 || req.ConnLimit < 0 {
 		return fmt.Errorf("限制不能为负数")
 	}
-	if err := checkRuleTLS(r, req.TLS, &in, &owner); err != nil {
+	if err := checkRuleTLS(req.TLS, &in, &owner); err != nil {
 		return err
 	}
-	if req.SendPP < 0 || req.SendPP > 2 {
-		return fmt.Errorf("发送 Proxy Protocol 需为 0（关闭）、1 或 2")
+	if req.SendPP < 0 || req.SendPP > 3 {
+		return fmt.Errorf("不支持的 Proxy Protocol 模式")
 	}
 	if req.GroupID != 0 && db.First(&RuleGroup{}, "id = ? AND user_id = ?", req.GroupID, r.UserID).Error != nil {
 		return fmt.Errorf("规则分组不存在")
@@ -203,7 +215,7 @@ func applyRuleReq(r *Rule, req *ruleReq) error {
 	r.ListenPort, r.Targets, r.LB, r.Paused = port, targets, req.LB, req.Paused
 	r.SpeedLimit, r.GroupID = req.SpeedLimit, req.GroupID
 	r.AcceptPP, r.SendPP, r.IPLimit, r.ConnLimit = req.AcceptPP, req.SendPP, req.IPLimit, req.ConnLimit
-	r.TLS, r.TLSConfig = nil, ""
+	r.TLS, r.TLSConfig, r.TLSUnsupported = nil, "", false
 	if req.TLS != nil && req.TLS.Mode != tlsOff {
 		raw, _ := json.Marshal(req.TLS)
 		r.TLS, r.TLSConfig = req.TLS, string(raw)
@@ -237,13 +249,21 @@ func handleListRules(c *gin.Context) {
 	for _, x := range users {
 		names[x.ID] = x.Username
 	}
+	var categories []RuleGroup
+	groupNames := map[uint]string{}
+	db.Find(&categories)
+	for _, g := range categories {
+		groupNames[g.ID] = g.Name
+	}
 	out := make([]ruleDTO, 0, len(rules))
 	for _, r := range rules {
 		st, msg := getRuleStatus(r.ID)
-		if r.Paused {
+		if r.TLSUnsupported {
+			st, msg = "paused", unsupportedTLSMessage
+		} else if r.Paused {
 			st, msg = "paused", ""
 		}
-		out = append(out, ruleDTO{r, names[r.UserID], st, msg})
+		out = append(out, ruleDTO{r, names[r.UserID], st, msg, groupNames[r.GroupID]})
 	}
 	c.JSON(200, out)
 }
@@ -318,107 +338,251 @@ func handleDeleteRule(c *gin.Context) {
 	c.JSON(200, gin.H{"ok": true})
 }
 
-// batchRuleReq 同时读取本站导出字段和 nyanpass 的目标地址及发送代理协议字段。
-type batchRuleReq struct {
-	ruleReq
-	Dest          []string `json:"dest"`
-	ProxyProtocol int      `json:"proxy_protocol"`
-	SendPP        *int     `json:"send_pp"`
+func currentSettings(r *Rule) ruleReq {
+	return ruleReq{Name: r.Name, InGroupID: r.InGroupID, OutGroupID: r.OutGroupID, ListenPort: r.ListenPort,
+		Targets: r.Targets, LB: r.LB, Paused: r.Paused, SpeedLimit: r.SpeedLimit, GroupID: r.GroupID,
+		AcceptPP: r.AcceptPP, SendPP: r.SendPP, IPLimit: r.IPLimit, ConnLimit: r.ConnLimit, TLS: r.TLS}
 }
 
-func (item batchRuleReq) request() ruleReq {
-	req := item.ruleReq
-	if req.Targets == "" {
-		req.Targets = strings.Join(item.Dest, "\n")
+type batchFields map[string]json.RawMessage
+
+// 统一字段名称后再应用覆盖，避免同一字段出现两种拼写时使用旧值。
+func importFields(line string, settings bool) (batchFields, error) {
+	fields := batchFields{}
+	if !strings.HasPrefix(line, "{") && !settings {
+		parts := strings.Split(line, "#")
+		if len(parts) != 4 {
+			return nil, fmt.Errorf("应为 名称#监听端口#目标地址#目标端口 或一行一个 JSON 对象")
+		}
+		port := 0
+		if parts[1] != "" {
+			n, err := strconv.Atoi(parts[1])
+			if err != nil || n < 1 {
+				return nil, fmt.Errorf("监听端口错误")
+			}
+			port = n
+		}
+		fields["name"], _ = json.Marshal(parts[0])
+		fields["listen_port"], _ = json.Marshal(port)
+		fields["targets"], _ = json.Marshal(net.JoinHostPort(strings.Trim(parts[2], "[]"), parts[3]))
+		return fields, nil
 	}
-	req.SendPP = item.ProxyProtocol
-	if item.SendPP != nil {
-		req.SendPP = *item.SendPP
+	if json.Unmarshal([]byte(line), &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("JSON 规则格式错误")
 	}
-	return req
+	if marker := fields["tls_unsupported"]; marker != nil && string(marker) != "false" {
+		return nil, fmt.Errorf("%s", unsupportedTLSMessage)
+	}
+	// 在批量覆盖之前检查原始配置，避免用统一设置悄悄替换不支持的 TLS 模式。
+	if raw := fields["tls"]; raw != nil && string(raw) != "null" {
+		var cfg ruleTLS
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, err
+		}
+	}
+	// 本站旧规则的 send_pp=2 只覆盖 TCP。导入时将官方枚举映射到本站的协议值。
+	// 0.9.7 的逐行导出带有 accept_pp、conn_limit 和 lb，保留其旧行为。
+	legacy := fields["accept_pp"] != nil && fields["conn_limit"] != nil && fields["lb"] != nil
+	if v, ok := fields["proxy_protocol"]; ok && !legacy {
+		switch string(v) {
+		case "2":
+			fields["proxy_protocol"] = json.RawMessage("3")
+		case "3":
+			fields["proxy_protocol"] = json.RawMessage("2")
+		}
+	}
+	for alias, key := range map[string]string{"proxy_protocol": "send_pp", "dest_policy": "lb", "connection_limit": "conn_limit", "accept_proxy_protocol": "accept_pp"} {
+		if val, ok := fields[alias]; ok {
+			if _, exists := fields[key]; !exists {
+				fields[key] = val
+			}
+			delete(fields, alias)
+		}
+	}
+	if settings {
+		for k := range fields {
+			switch k {
+			case "lb", "accept_pp", "send_pp", "conn_limit", "ip_limit", "speed_limit", "tls", "paused":
+			default:
+				return nil, fmt.Errorf("JSON 设置不能覆盖字段 %s", k)
+			}
+		}
+	}
+	if d, ok := fields["dest"]; ok {
+		var targets []string
+		if err := json.Unmarshal(d, &targets); err != nil {
+			return nil, fmt.Errorf("dest 应为地址数组")
+		}
+		if _, exists := fields["targets"]; !exists {
+			fields["targets"], _ = json.Marshal(strings.Join(targets, "\n"))
+		}
+		delete(fields, "dest")
+	}
+	if string(fields["lb"]) == `"round"` {
+		fields["lb"] = json.RawMessage(`"roundrobin"`)
+	}
+	switch string(fields["accept_pp"]) {
+	case "0":
+		fields["accept_pp"] = json.RawMessage("false")
+	case "1":
+		fields["accept_pp"] = json.RawMessage("true")
+	}
+	return fields, nil
 }
 
-func parseBatchRuleLine(line string) (ruleReq, error) {
-	parts := strings.Split(line, "#")
-	if strings.HasPrefix(line, "{") {
-		var item batchRuleReq
-		if err := json.Unmarshal([]byte(line), &item); err == nil {
-			return item.request(), nil
-		} else if len(parts) != 4 {
-			return ruleReq{}, fmt.Errorf("JSON 规则格式错误")
+func saveImportedRule(r *Rule, name string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if name != "" {
+			group := RuleGroup{UserID: r.UserID, Name: name}
+			if err := tx.Where("user_id=? AND name=?", r.UserID, name).FirstOrCreate(&group).Error; err != nil {
+				return err
+			}
+			r.GroupID = group.ID
 		}
-	}
-	if len(parts) != 4 {
-		return ruleReq{}, fmt.Errorf("格式应为 名称#监听端口#目标地址#目标端口 或一行一个 JSON 对象")
-	}
-	port := 0
-	if parts[1] != "" {
-		var err error
-		if port, err = strconv.Atoi(parts[1]); err != nil || port < 1 {
-			return ruleReq{}, fmt.Errorf("监听端口错误")
+		if r.ID == 0 {
+			return tx.Create(r).Error
 		}
-	}
-	return ruleReq{Name: parts[0], ListenPort: port,
-		Targets: net.JoinHostPort(strings.Trim(parts[2], "[]"), parts[3])}, nil
+		// 更新配置时保留并发写入的流量统计，禁止 Save 的缺行插入行为。
+		result := tx.Model(&Rule{}).Where("id=? AND user_id=? AND in_group_id=? AND listen_port=?", r.ID, r.UserID, r.InGroupID, r.ListenPort).
+			Select("Name", "OutGroupID", "Targets", "LB", "Paused", "SpeedLimit", "GroupID", "AcceptPP", "SendPP", "IPLimit", "ConnLimit", "TLSConfig").Updates(r)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			var n int64
+			if err := tx.Model(&Rule{}).Where("id=? AND user_id=?", r.ID, r.UserID).Count(&n).Error; err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("规则已被删除")
+			}
+		}
+		return nil
+	})
 }
 
 // handleBatchRules 支持导出的 JSON 数组、每行一个 JSON 对象和旧版 # 分隔格式。
 func handleBatchRules(c *gin.Context) {
 	var req struct {
-		InGroupID  uint           `json:"in_group_id"`
-		OutGroupID uint           `json:"out_group_id"`
-		Lines      string         `json:"lines"`
-		Rules      []batchRuleReq `json:"rules"`
+		InGroupID  uint              `json:"in_group_id"`
+		OutGroupID uint              `json:"out_group_id"`
+		Lines      string            `json:"lines"`
+		Mode       string            `json:"mode"`
+		Defaults   json.RawMessage   `json:"defaults"`
+		Rules      []json.RawMessage `json:"rules"`
 	}
 	if c.ShouldBindJSON(&req) != nil {
 		fail(c, 400, "请求格式错误")
 		return
 	}
 	u := me(c)
-	created := 0
+	updating := req.Mode == "update"
+	if (req.Mode != "" && req.Mode != "create" && !updating) || (updating && (req.InGroupID == 0 || len(req.Defaults) > 0)) {
+		fail(c, 400, "修改模式必须选择入口，且不支持统一覆盖")
+		return
+	}
+	var defaults batchFields
+	if len(req.Defaults) > 0 {
+		var err error
+		defaults, err = importFields(string(req.Defaults), true)
+		if err != nil {
+			fail(c, 400, err.Error())
+			return
+		}
+	}
+	created, updated := 0, 0
 	errs := []string{}
-	importRule := func(rr ruleReq, location string) bool {
-		if err := checkQuota(u, 1); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", location, err.Error()))
-			return false
-		}
-		if rr.InGroupID == 0 {
-			rr.InGroupID, rr.OutGroupID = req.InGroupID, req.OutGroupID
-		}
-		rr.GroupID = 0 // 分组是导出者自己的，不跟着走
+	type entry struct {
+		rule     ruleReq
+		raw      []byte
+		location string
+	}
+	importRule := func(row entry) bool {
+		rr, location := row.rule, row.location
 		r := Rule{UserID: u.ID}
+		if updating {
+			if rr.ListenPort < 1 || rr.ListenPort > 65535 || (rr.InGroupID != 0 && rr.InGroupID != req.InGroupID) {
+				errs = append(errs, location+": 请指定所选入口下的有效监听端口")
+				return true
+			}
+			if db.Where("user_id=? AND in_group_id=? AND listen_port=?", u.ID, req.InGroupID, rr.ListenPort).First(&r).Error != nil {
+				errs = append(errs, location+": 未匹配到当前用户的规则")
+				return true
+			}
+			rr = currentSettings(&r)
+			// 未列出的 TLS 字段也应保留，例如已有的回源校验与自有证书。
+			if json.Unmarshal(row.raw, &rr) != nil {
+				errs = append(errs, location+": 字段格式错误")
+				return true
+			}
+			rr.InGroupID, rr.ListenPort = r.InGroupID, r.ListenPort
+		} else {
+			if err := checkQuota(u, 1); err != nil {
+				errs = append(errs, location+": "+err.Error())
+				return false
+			}
+			if rr.InGroupID == 0 {
+				rr.InGroupID, rr.OutGroupID = req.InGroupID, req.OutGroupID
+			}
+		}
+		if rr.NeedsKey {
+			errs = append(errs, location+": 导出时已省略自有证书，请补齐证书和私钥并移除 requires_tls_key 后再导入")
+			return true
+		}
+		rr.GroupName = strings.TrimSpace(rr.GroupName)
+		if len(rr.GroupName) > 64 {
+			errs = append(errs, location+": 规则分组名称过长")
+			return true
+		}
+		if rr.GroupName != "" {
+			rr.GroupID = 0
+		} // 跨实例按当前用户名下的分组名称匹配
 		if err := applyRuleReq(&r, &rr); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %s", location, err.Error()))
-		} else if err := db.Create(&r).Error; err != nil {
+		} else if err := saveImportedRule(&r, rr.GroupName); err != nil {
 			errs = append(errs, fmt.Sprintf("%s保存失败: %s", location, err.Error()))
 		} else {
-			created++
+			if updating {
+				updated++
+				clearRuleStatus(r.ID)
+			} else {
+				created++
+			}
 		}
 		return true
 	}
+	add := func(line, location string) bool {
+		fields, err := importFields(line, false)
+		if err != nil {
+			errs = append(errs, location+": "+err.Error())
+			return true
+		}
+		for k, v := range defaults {
+			fields[k] = v
+		}
+		b, _ := json.Marshal(fields)
+		var rr ruleReq
+		if json.Unmarshal(b, &rr) != nil {
+			errs = append(errs, location+": 字段格式错误")
+			return true
+		}
+		return importRule(entry{rr, b, location})
+	}
+	more := true
 	for i, item := range req.Rules {
-		rr := item.request()
-		if !importRule(rr, fmt.Sprintf("第 %d 条「%s」", i+1, rr.Name)) {
+		if more = add(strings.TrimSpace(string(item)), fmt.Sprintf("第 %d 条", i+1)); !more {
 			break
 		}
 	}
-	for i, line := range strings.Split(req.Lines, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		location := fmt.Sprintf("第 %d 行", i+1)
-		rr, err := parseBatchRuleLine(line)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", location, err.Error()))
-			continue
-		}
-		if !importRule(rr, location) {
-			break
+	if more {
+		for i, line := range strings.Split(strings.TrimPrefix(req.Lines, "\uFEFF"), "\n") {
+			if s := strings.TrimSpace(line); s != "" && !add(s, fmt.Sprintf("第 %d 行", i+1)) {
+				break
+			}
 		}
 	}
 	nudgeAll()
-	c.JSON(200, gin.H{"created": created, "errors": errs})
+	c.JSON(200, gin.H{"created": created, "updated": updated, "errors": errs})
 }
 
 // handleBatchAction 对选中的多条规则执行同一个操作。
@@ -459,9 +623,7 @@ func handleBatchAction(c *gin.Context) {
 			errs = append(errs, fmt.Sprintf("规则 #%d 不存在", id))
 			continue
 		}
-		rr := ruleReq{Name: r.Name, InGroupID: r.InGroupID, OutGroupID: r.OutGroupID, ListenPort: r.ListenPort,
-			Targets: r.Targets, LB: r.LB, Paused: r.Paused, SpeedLimit: r.SpeedLimit, GroupID: r.GroupID,
-			AcceptPP: r.AcceptPP, SendPP: r.SendPP, IPLimit: r.IPLimit, ConnLimit: r.ConnLimit, TLS: r.TLS}
+		rr := currentSettings(&r)
 		switch req.Action {
 		case "delete":
 			db.Delete(&r)

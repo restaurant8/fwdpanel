@@ -5,7 +5,7 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
-  BarChartOutlined, CheckSquareOutlined, CopyOutlined, DeleteOutlined, FileAddOutlined, FireOutlined, FolderAddOutlined,
+  EditOutlined, CodeOutlined, BugOutlined, SwapOutlined, BarChartOutlined, CheckSquareOutlined, CopyOutlined, DeleteOutlined, FileAddOutlined, FireOutlined, FolderAddOutlined,
   PauseCircleOutlined, PlayCircleOutlined, SearchOutlined, SettingOutlined, SyncOutlined,
 } from '@ant-design/icons'
 import { api, Group, isOutType, NamedGroup, Rule, RuleTLS } from '../api'
@@ -22,11 +22,16 @@ const statusTag: Record<Rule['status'], { color: string; text: string }> = {
 const lbOpts = [
   { value: 'random', label: '随机' },
   { value: 'roundrobin', label: '轮询' },
+  { value: 'ip_hash', label: 'IP 哈希' },
+  { value: 'least_load', label: '最小连接数' },
   { value: 'failover', label: '故障转移' },
 ]
-const tlsModes = ['未开启', '独立规则', '母规则 (提供共享)', '子规则 (引用端口)']
+// 保持已有 send_pp=2 规则只发送 TCP 头。外部 JSON 使用相反的 2 和 3。
+const translatePP = (v?: number) => v === 2 ? 3 : v === 3 ? 2 : v
+const sendOptions = [{ value: 0, label: '关闭' }, { value: 1, label: 'v1 (TCP)' }, { value: 3, label: 'v2 (TCP+UDP)' }, { value: 2, label: 'v2 (TCP)' }]
+const tlsModes = ['未开启', '独立规则']
 
-type BatchResult = { done?: number; created?: number; errors: string[] }
+type BatchResult = { done?: number; created?: number; updated?: number; errors: string[] }
 interface DiagNode { node: string; err?: string; results?: { target: string; ok: boolean; ms: number; err?: string }[] }
 type Draft = Partial<Rule> & { speed_mbps?: number; enabled?: boolean }
 
@@ -84,9 +89,11 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
   const [draft, setDraft] = useState<Draft | null>(null)
   const [tls, setTls] = useState<RuleTLS | null>(null) // 正在编辑的 TLS 入站设置
   const [importOpen, setImportOpen] = useState(false)
-  const [imp, setImp] = useState<{ in_group_id?: number; out_group_id: number; lines: string }>({ out_group_id: 0, lines: '' })
+  const [imp, setImp] = useState<{ in_group_id?: number; out_group_id: number; lines: string; defaults?: string; update?: boolean }>({ out_group_id: 0, lines: '' })
   const [importErrors, setImportErrors] = useState<string[]>([])
-  const [exportText, setExportText] = useState<string | null>(null)
+  const [exportRows, setExportRows] = useState<Rule[] | null>(null)
+  const [withSecrets, setWithSecrets] = useState(false)
+  const [rawRule, setRawRule] = useState<string | null>(null)
   const [sw, setSw] = useState<SwitchForm | null>(null)
   const [groupsOpen, setGroupsOpen] = useState(false)
   const [newGroup, setNewGroup] = useState('')
@@ -150,7 +157,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
     const inG = inId ? groupById[inId] : undefined
     const outs = groups
       .filter((g) => isOutType(g.type))
-      .filter((g) => !inG || !inG.allowed_out.length || inG.allowed_out.includes(g.id))
+      .filter((g) => !inG || (g.personal && inG.split_out_policy ? !inG.no_personal : !inG.allowed_out.length || inG.allowed_out.includes(g.id)))
       .filter((g) => !inG || !g.allowed_in.length || g.allowed_in.includes(inG.id))
       .map((g) => ({ value: g.id, label: <Space size={4}>#{g.id} <GroupLabel g={g} /></Space> }))
     const direct = { value: 0, label: '#0 不使用隧道，直接转发' }
@@ -162,14 +169,22 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
 
   // ---------- 单条规则 ----------
 
-  const openEdit = (r: Partial<Rule>) =>
-    setDraft({
+  const draftOf = (r: Partial<Rule>): Draft => ({
       out_group_id: 0, lb: 'random', accept_pp: false, send_pp: 0, ip_limit: 0, conn_limit: 0,
       group_id: typeof filter === 'number' ? filter : 0,
       ...r,
+      tls: r.tls_unsupported ? { mode: 1 } : r.tls,
       speed_mbps: r.speed_limit ? +(r.speed_limit / MBPS).toFixed(2) : 0,
       enabled: !r.paused,
     })
+  const openEdit = (r: Partial<Rule>) => setDraft(draftOf(r))
+  const rawSettings = (d: Draft) => JSON.stringify({
+    name: d.name, in_group_id: d.in_group_id, out_group_id: d.out_group_id,
+    listen_port: d.listen_port ?? 0, dest: d.targets?.split('\n'), dest_policy: d.lb === 'roundrobin' ? 'round' : d.lb,
+    speed_limit: Math.round((d.speed_mbps || 0) * MBPS), accept_proxy_protocol: d.accept_pp ? 1 : 0,
+    proxy_protocol: translatePP(d.send_pp), ip_limit: d.ip_limit, connection_limit: d.conn_limit,
+    group_id: d.group_id, paused: !d.enabled, tls: d.tls,
+  }, null, 2)
   const set = (patch: Draft) => setDraft((d) => ({ ...d, ...patch }))
   const draftIn = draft?.in_group_id ? groupById[draft.in_group_id] : undefined
 
@@ -181,6 +196,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
 
   const save = async () => {
     if (!draft) return
+    if (draft.tls_unsupported && draft.tls?.mode !== 1) return message.error('请配置独立 TLS 入站后保存')
     if (!draft.name?.trim()) return message.error('请填写名称')
     if (!draft.in_group_id) return message.error('请选择入口')
     if (!draft.targets?.trim()) return message.error('请填写目标地址')
@@ -249,18 +265,22 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
   const openExport = () => {
     const src = selected.length ? rules.filter((r) => selected.includes(r.id)) : shown
     if (!src.length) return message.info('没有可导出的规则')
-    setExportText(
-      JSON.stringify(
-        src.map((r) => ({
-          name: r.name, in_group_id: r.in_group_id, out_group_id: r.out_group_id, listen_port: r.listen_port,
-          targets: r.targets, lb: r.lb, speed_limit: r.speed_limit, accept_pp: r.accept_pp, send_pp: r.send_pp,
-          ip_limit: r.ip_limit, conn_limit: r.conn_limit,
-        })),
-        null,
-        2,
-      ),
-    )
+    if (src.some(r => r.tls_unsupported)) return message.warning('所选规则含已停用的 TLS 配置，请先改为独立 TLS 或仅勾选可导出的规则')
+    setWithSecrets(false)
+    setExportRows(src)
   }
+  const hasSecrets = exportRows?.some((r) => !!r.tls?.key)
+  const exportText = exportRows?.map((r) => {
+    const redacted = !!r.tls?.key && !withSecrets
+    return JSON.stringify({
+      name: r.name, in_group_id: r.in_group_id, out_group_id: r.out_group_id,
+      listen_port: r.listen_port, dest: r.targets.split('\n'), dest_policy: r.lb === 'roundrobin' ? 'round' : r.lb, speed_limit: r.speed_limit,
+      accept_proxy_protocol: r.accept_pp ? 1 : 0, proxy_protocol: translatePP(r.send_pp), ip_limit: r.ip_limit, connection_limit: r.conn_limit,
+      paused: r.paused, group_id: r.group_id, group_name: r.group_name,
+      tls: redacted ? { ...r.tls, key: undefined, cert: undefined } : r.tls,
+      requires_tls_key: redacted || undefined,
+    })
+  }).join('\n') ?? ''
 
   const openImport = () => {
     setImportErrors([])
@@ -268,10 +288,16 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
     setImportOpen(true)
   }
   const runImport = async () => {
-    if (!imp.in_group_id) return message.error('请选择入口')
     const text = imp.lines.trim()
     if (!text) return message.error('请填写批量规则')
     let body: Record<string, unknown> = { in_group_id: imp.in_group_id, out_group_id: imp.out_group_id }
+    if (imp.update) {
+      if (!imp.in_group_id) return message.error('请选择入口')
+      body.mode = 'update'
+    } else if (imp.defaults?.trim()) {
+      try { body.defaults = JSON.parse(imp.defaults) }
+      catch { return message.error('JSON 设置格式错误') }
+    }
     if (text.startsWith('[')) {
       try {
         body = { ...body, rules: JSON.parse(text) }
@@ -281,7 +307,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
     } else body = { ...body, lines: imp.lines }
     try {
       const res = await api<BatchResult>('POST', '/rules/batch', body)
-      message.success(`已导入 ${res.created} 条规则`)
+      message.success(imp.update ? `已修改 ${res.updated} 条规则` : `已导入 ${res.created} 条规则`)
       setImportErrors(res.errors)
       if (!res.errors.length) setImportOpen(false)
       load()
@@ -338,7 +364,8 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
       render: (n: string, r) => (
         <Space size={4}>
           {n}
-          {r.tls && <Tag color="blue">TLS {tlsModes[r.tls.mode].slice(0, 3)}</Tag>}
+          {r.tls_unsupported && <Tag color="warning">TLS 配置已停用</Tag>}
+          {r.tls?.mode === 1 && <Tag color="blue">独立 TLS</Tag>}
           {(r.accept_pp || r.send_pp > 0) && <Tag>PP</Tag>}
           {r.speed_limit > 0 && <Tag color="orange">{fmtSpeed(r.speed_limit)}</Tag>}
         </Space>
@@ -391,12 +418,14 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
     {
       title: '操作',
       render: (_, r) => (
-        <Space>
-          <a onClick={() => runDiag(r)}>诊断</a>
-          <a onClick={() => openEdit(r)}>编辑</a>
-          <a onClick={() => batch(r.paused ? 'resume' : 'pause', 0, [r.id])}>{r.paused ? '启动' : '暂停'}</a>
+        <Space size={4}>
+          <Tooltip title="诊断"><Button disabled={r.tls_unsupported} aria-label="诊断" icon={<BugOutlined />} onClick={() => runDiag(r)}/></Tooltip>
+          {!adminView && <Tooltip title="复制"><Button disabled={r.tls_unsupported} aria-label="复制" icon={<CopyOutlined />} onClick={() => openEdit({...r,id:undefined,listen_port:0})}/></Tooltip>}
+          <Tooltip title="编辑"><Button aria-label="编辑" icon={<EditOutlined />} onClick={() => openEdit(r)}/></Tooltip>
+          <Tooltip title="高级编辑"><Button aria-label="高级编辑" icon={<CodeOutlined />} onClick={() => {openEdit(r);setRawRule(rawSettings(draftOf(r)))}}/></Tooltip>
+          <Tooltip title={r.paused?'启动':'暂停'}><Button disabled={r.tls_unsupported} aria-label={r.paused?'启动':'暂停'} icon={r.paused?<PlayCircleOutlined/>:<PauseCircleOutlined/>} onClick={() => batch(r.paused ? 'resume' : 'pause', 0, [r.id])}/></Tooltip>
           <Popconfirm title={`删除规则「${r.name}」？`} onConfirm={() => batch('delete', 0, [r.id])}>
-            <a style={{ color: '#ff4d4f' }}>删除</a>
+            <Button aria-label="删除" danger icon={<DeleteOutlined />}/>
           </Popconfirm>
         </Space>
       ),
@@ -414,9 +443,9 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
   const openSwitch = () => !need() && setSw({})
 
   return (
-    <Card
+    <Card className="rules-card"
       title={
-        <Space size={16} wrap style={{ padding: '12px 0' }}>
+        <Space size={16} wrap style={{ padding: '16px 0' }}>
           <span>{adminView ? `找到 ${shown.length} 条规则` : '我的转发规则'}</span>
           {adminView && <Button onClick={onBack}>返回所有用户</Button>}
           <Button icon={<SearchOutlined />} type={search ? 'primary' : 'default'} onClick={() => setSearchOpen(true)}>
@@ -427,12 +456,12 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
         </Space>
       }
     >
-      <Space wrap size={[14, 8]} style={{ marginBottom: 12 }}>
+      <Space className="rule-info" wrap size={[14, 8]} style={{ marginBottom: 14 }}>
         {!adminView && (
           <>
-            <Tag style={{ margin: 0 }}>流量: {fmtTraffic(user.traffic_used, user.traffic_limit)}</Tag>
+            <Tag style={{ margin: 0 }}>流量: {user.traffic_limit ? fmtTraffic(user.traffic_used, user.traffic_limit) : fmtGiB(user.traffic_used)}</Tag>
             <Tag style={{ margin: 0 }}>到期: {fmtTime(user.expire_at)}</Tag>
-            <Tag style={{ margin: 0 }}>规则数: {rules.length} / {user.max_rules || '不限'}</Tag>
+            <Tag style={{ margin: 0 }}>规则数: {rules.length}<span className={user.max_rules ? '' : 'unlimited'}> / {user.max_rules || '不限'}</span></Tag>
           </>
         )}
         {ofUser && <Tag style={{ margin: 0 }}>用户: {ofUser.username} (#{ofUser.id})</Tag>}
@@ -446,7 +475,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
         </span>
       </Space>
       <div>
-        <Space wrap size={[14, 8]} style={{ marginBottom: 14 }}>
+        <Space className={adminView ? undefined : "rule-actions"} wrap size={[14, 8]} style={{ marginBottom: 14 }}>
           {!adminView && <Button icon={<FileAddOutlined />} onClick={() => openEdit({})}>添加规则</Button>}
           {!adminView && <Button icon={<FileAddOutlined />} onClick={openImport}>批量导入</Button>}
           <Button icon={<CopyOutlined />} onClick={openExport}>批量导出</Button>
@@ -468,7 +497,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
         rowSelection={{ selectedRowKeys: selected, onChange: (keys) => setSelected(keys as number[]) }}
         pagination={{
           showSizeChanger: true,
-          pageSizeOptions: [10, 20, 50, 100, 200],
+          pageSizeOptions: [10, 20, 50, 100, 200, 500, 1000],
           current: page,
           pageSize,
           // 条数在 10 条以内也显示分页条，否则选了 10 条/页之后就没法再改回来
@@ -503,19 +532,20 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
       {/* 添加 / 编辑规则 */}
       <Modal
         title={draft?.id ? '编辑规则' : '添加规则'}
-        open={!!draft}
+        open={!!draft} centered closable={false}
         onOk={save}
         onCancel={() => setDraft(null)}
         width={416}
-        className="tight-form"
+        className="tight-form rule-editor"
         destroyOnClose
       >
         {draft && (
           <>
+            {draft.tls_unsupported && <Alert type="warning" showIcon message="旧版或无效 TLS 配置已停用" description="请为此规则配置独立端口、SNI 和证书，并检查回源设置。保存将替换原有 TLS 配置。" />}
             <Field
               label="名称"
               extra={
-                <a style={{ fontWeight: 400, marginLeft: 48 }} onClick={() => setTls(draft.tls ?? { mode: 0 })}>
+                <a style={{ fontWeight: 400, marginLeft: 52 }} onClick={() => setTls(draft.tls ?? { mode: 0 })}>
                   TLS 入站: {tlsModes[draft.tls?.mode ?? 0]}
                 </a>
               }
@@ -533,15 +563,19 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
                     {draftIn.direct_policy === 2 && <Tag color="warning" style={{ margin: 0 }}>强制直接转发</Tag>}
                     {draftIn.direct_policy === 0 && <Tag style={{ margin: 0 }}>禁止直接转发</Tag>}
                     <Tag style={{ margin: 0 }}>端口范围 {draftIn.port_range || '2000-65535'}</Tag>
-                    {!draftIn.block_udp && draftIn.direct_policy === 1 && <Tag color="success" style={{ margin: 0 }}>无屏蔽</Tag>}
+                    {draftIn.blocked_protocol?.length ? <Tag color="orange">屏蔽协议 {draftIn.blocked_protocol.join('、')}</Tag> : null}
+                    {draftIn.blocked_host?.length ? <Tag color="orange">屏蔽域名 {draftIn.blocked_host.join('、')}</Tag> : null}
+                    {draftIn.allowed_host?.length ? <Tag color="blue">仅允许域名 {draftIn.allowed_host.join('、')}</Tag> : null}
+                    {draftIn.blocked_path?.length ? <Tag color="orange">屏蔽路径 {draftIn.blocked_path.join('、')}</Tag> : null}
+                    {draftIn.tls_inbound_policy ? <Tag color="blue">{draftIn.tls_inbound_policy === 2 ? '强制 TLS，仅管理员可用' : '强制 TLS 入站'}</Tag> : null}
                   </Space>
                 </div>
               </Field>
             )}
             <Field label="监听端口">
-              <Space>
+              <div style={{display:'flex',gap:8, marginBottom: 28}}>
                 <InputNumber
-                  min={1} max={65535} placeholder="留空则随机" style={{ width: draftIn ? 246 : 354 }}
+                  min={1} max={65535} placeholder="留空则随机" style={{ width: "100%", minWidth: 0 }}
                   value={draft.listen_port || null} onChange={(v) => set({ listen_port: v ?? 0 })}
                 />
                 {draftIn && (
@@ -553,7 +587,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
                     {draft.enabled ? '保存后启用规则' : '保存后暂停规则'}
                   </Tag>
                 )}
-              </Space>
+              </div>
             </Field>
             {draftIn?.connect_addr && (
               <Field label="连接信息">
@@ -572,7 +606,6 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
               />
             </Field>
             <Collapse
-              defaultActiveKey={['adv']}
               items={[
                 {
                   key: 'adv',
@@ -588,10 +621,10 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
                           options={[{ value: 0, label: '关闭' }, { value: 1, label: '开启' }]}
                         />
                       </Field>
-                      <Field label="发送 Proxy Protocol" tip="连接目标时先发送 Proxy Protocol 头，把客户端真实 IP 告诉目标。目标必须开启了对应版本的 Proxy Protocol。仅对 TCP 生效。">
+                      <Field label="发送 Proxy Protocol" tip="连接目标时先发送 Proxy Protocol 头，把客户端真实 IP 告诉目标。目标必须支持对应协议。选择 TCP+UDP 时会为每个 UDP 报文加上 v2 头。">
                         <Select
                           style={{ width: '100%' }} value={draft.send_pp} onChange={(v) => set({ send_pp: v })}
-                          options={[{ value: 0, label: '关闭' }, { value: 1, label: 'v1' }, { value: 2, label: 'v2' }]}
+                          options={sendOptions}
                         />
                       </Field>
                       <Field label="规则限速" tip="0 表示不限。与用户限速叠加，每个入口单独计算。">
@@ -603,6 +636,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
                       <Field label="连接数限制" tip="本规则的并发连接数，0 表示不限。">
                         <InputNumber min={0} precision={0} style={{ width: '100%' }} value={draft.conn_limit} onChange={(v) => set({ conn_limit: v ?? 0 })} />
                       </Field>
+                      <Button type="link" style={{ padding: 0, marginBottom: 8 }} onClick={() => setRawRule(rawSettings(draft))}>高级编辑 JSON</Button>
                       <Field label="分组">
                         <Select style={{ width: '100%' }} options={ruleGroupOpts} value={draft.group_id} onChange={(v) => set({ group_id: v })} />
                       </Field>
@@ -613,6 +647,39 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
             />
           </>
         )}
+      </Modal>
+
+      <Modal title="规则高级编辑" open={rawRule !== null} onCancel={() => setRawRule(null)} okText="应用到表单" onOk={() => {
+        try {
+          const r = JSON.parse(rawRule || '')
+          if (!r || typeof r !== 'object' || Array.isArray(r)) throw Error('请输入规则对象')
+          if (r.requires_tls_key) throw Error('请补齐已省略的证书和私钥，再移除 requires_tls_key')
+          if (r.dest !== undefined) r.targets = r.dest.join('\n')
+          if (r.proxy_protocol !== undefined) r.send_pp = translatePP(r.proxy_protocol)
+          if (r.accept_proxy_protocol !== undefined) {
+            if (![0,1].includes(r.accept_proxy_protocol)) throw Error('接受 Proxy Protocol 应为 0 或 1')
+            r.accept_pp = !!r.accept_proxy_protocol
+          }
+          if (r.connection_limit !== undefined) r.conn_limit = r.connection_limit
+          if (r.dest_policy !== undefined) r.lb = r.dest_policy === 'round' ? 'roundrobin' : r.dest_policy
+          for (const k of ['dest','dest_policy','accept_proxy_protocol','proxy_protocol','connection_limit']) delete r[k]
+          if (r.tls) {
+            if (typeof r.tls !== 'object' || Array.isArray(r.tls)) throw Error('TLS 配置应为对象')
+            if (![0,1].includes(r.tls.mode ?? 1) || (r.tls.shared_type ?? 0) !== 0 ||
+                ['uid','share_port','parent_port','shared_uid'].some(k => k in r.tls)) throw Error('只支持独立 TLS 入站')
+            if ('origin_fetch' in r.tls || 'shaping' in r.tls) throw Error('请通过批量导入转换回源和整流设置，或使用 origin_tls、origin_name 和 shape')
+            for (const k of ['cert','key']) if (Array.isArray(r.tls[k])) r.tls[k] = r.tls[k].join('\n')
+            if (r.tls.mode == null) r.tls.mode = 1
+            if (r.tls.alpn != null && !Array.isArray(r.tls.alpn)) throw Error('ALPN 应为数组')
+            if (r.tls.shape != null && !Array.isArray(r.tls.shape)) throw Error('整流选项应为数组')
+          }
+          if (r.name != null && typeof r.name !== 'string' || r.targets != null && typeof r.targets !== 'string') throw Error('名称和目标应为文本')
+          set({ ...r, id: draft?.id, user_id: draft?.user_id, enabled: r.paused === undefined ? draft?.enabled : !r.paused,
+            speed_mbps: r.speed_limit === undefined ? draft?.speed_mbps : r.speed_limit / MBPS })
+          setRawRule(null)
+        } catch (err) { message.error(errMsg(err)) }
+      }}>
+        <Input.TextArea rows={16} value={rawRule || ''} onChange={(e) => setRawRule(e.target.value)} style={{ fontFamily: 'monospace' }} />
       </Modal>
 
       <Modal
@@ -638,89 +705,71 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
             {tls.mode === 1 && (
               <>
                 <Typography.Paragraph type="secondary">
-                  由入口完成 TLS 握手，再把解密后的流量转发给目标（目标收到的是明文）。只对 TCP 生效。
+                  入口完成 TLS 握手，可选择是否使用 TLS 连接源站。仅支持 TCP。
                 </Typography.Paragraph>
                 <Field label="SNI" tip="只接受带有这些 SNI 的连接，多个用逗号分隔。">
                   <Input placeholder="example.com" disabled={tls.empty_sni} value={tls.sni} onChange={(e) => setTls({ ...tls, sni: e.target.value })} />
                 </Field>
                 <Field label="不校验 SNI" inline><Switch checked={!!tls.empty_sni} onChange={(v) => setTls({ ...tls, empty_sni: v, force_empty_sni: v && tls.force_empty_sni })} /></Field>
                 <Field label="拒绝带 SNI 的连接" inline><Switch disabled={!tls.empty_sni} checked={!!tls.force_empty_sni} onChange={(v) => setTls({ ...tls, force_empty_sni: v })} /></Field>
-              </>
-            )}
-            {tls.mode === 2 && (
-              <>
-                <Typography.Paragraph type="secondary">
-                  母规则监听本规则的端口，自己不转发，而是按客户端的 SNI 把连接交给引用它的子规则。这样多条规则可以共用一个端口（例如 443）。本规则的目标地址不会被使用。
-                </Typography.Paragraph>
-                <Field label="Uid" tip="允许哪些用户的子规则引用，填用户 ID，多个用逗号分隔；0 或留空表示所有用户。">
-                  <Input placeholder="0" value={tls.uid} onChange={(e) => setTls({ ...tls, uid: e.target.value })} />
+                <Field label="TLS 回源" inline><Switch checked={!!tls.origin_tls} onChange={(v) => setTls({ ...tls, origin_tls: v, origin_name: v ? tls.origin_name : undefined })} /></Field>
+                {tls.origin_tls && <Field label="回源证书域名"><Input value={tls.origin_name} placeholder="默认使用目标主机名，校验源站证书" onChange={(e) => setTls({ ...tls, origin_name: e.target.value.trim() })} /></Field>}
+                <Field label="响应整流">
+                  <Select mode="multiple" style={{width:'100%'}} placeholder="默认关闭" value={tls.shape ?? []} onChange={(shape) => setTls({ ...tls, shape })}
+                    options={[{value:1,label:'阻断 TLS 1.2 及以下'},{value:2,label:'阻断 TLS'},{value:3,label:'阻断非 101 的 HTTP/1 响应'},{value:4,label:'阻断 HTTP 101'},{value:2000,label:'IPv6 入站跳过整流'}]} />
                 </Field>
+                <Collapse
+                  items={[
+                    {
+                      key: 'cert',
+                      label: '证书与 ALPN（可选）',
+                      children: (
+                        <>
+                          <Field label="ALPN" tip="不为空时，只接受支持其中之一的客户端。多个用逗号分隔，例如 h2,http/1.1">
+                            <Input value={(tls.alpn ?? []).join(',')} onChange={(e) => setTls({ ...tls, alpn: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} />
+                          </Field>
+                          <Field label="证书 (PEM)" tip="留空时节点使用临时自签证书。正式环境请配置客户端信任的证书。">
+                            <Input.TextArea rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={tls.cert} onChange={(e) => setTls({ ...tls, cert: e.target.value })} />
+                          </Field>
+                          <Field label="私钥 (PEM)">
+                            <Input.TextArea rows={3} placeholder="-----BEGIN PRIVATE KEY-----" value={tls.key} onChange={(e) => setTls({ ...tls, key: e.target.value })} />
+                          </Field>
+                        </>
+                      ),
+                    },
+                  ]}
+                />
               </>
-            )}
-            {tls.mode === 3 && (
-              <>
-                <Typography.Paragraph type="secondary">
-                  子规则不监听端口，而是引用同一入口上某个母规则的端口，用 SNI 区分。本规则的"监听端口"只用来标识规则，随意填写即可。
-                </Typography.Paragraph>
-                <Field label="共享 TLS 端口" tip="母规则的端口。">
-                  <InputNumber style={{ width: '100%' }} min={1} max={65535} value={tls.share_port} onChange={(v) => setTls({ ...tls, share_port: v ?? undefined })} />
-                </Field>
-                <Field label="SNI" tip="客户端用这个 SNI 连接母规则的端口时，会被转给本规则。同一个母规则下不能重复。">
-                  <Input placeholder="a.example.com" value={tls.sni} onChange={(e) => setTls({ ...tls, sni: e.target.value })} />
-                </Field>
-              </>
-            )}
-            {(tls.mode === 1 || tls.mode === 3) && (
-              <Collapse
-                items={[
-                  {
-                    key: 'cert',
-                    label: '证书与 ALPN（可选）',
-                    children: (
-                      <>
-                        <Field label="ALPN" tip="不为空时，只接受支持其中之一的客户端。多个用逗号分隔，例如 h2,http/1.1">
-                          <Input value={(tls.alpn ?? []).join(',')} onChange={(e) => setTls({ ...tls, alpn: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} />
-                        </Field>
-                        <Field label="证书 (PEM)" tip="留空则使用节点自动生成的自签证书，客户端需要关闭证书校验。">
-                          <Input.TextArea rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={tls.cert} onChange={(e) => setTls({ ...tls, cert: e.target.value })} />
-                        </Field>
-                        <Field label="私钥 (PEM)">
-                          <Input.TextArea rows={3} placeholder="-----BEGIN PRIVATE KEY-----" value={tls.key} onChange={(e) => setTls({ ...tls, key: e.target.value })} />
-                        </Field>
-                      </>
-                    ),
-                  },
-                ]}
-              />
             )}
           </>
         )}
       </Modal>
 
-      <Modal title="批量导入 ⇋" open={importOpen} onOk={runImport} onCancel={() => setImportOpen(false)} width={416} className="tight-form" destroyOnClose>
+      <Modal title={<Space>{imp.update?'批量导入（修改）':'批量导入'}
+        <Tooltip title={imp.update?'切换为批量导入':'切换为批量导入（修改）'}>
+          <Button type="link" size="small" aria-label="切换导入模式" icon={<SwapOutlined />} onClick={() => {setImp({...imp,update:!imp.update});setImportErrors([])}}/>
+        </Tooltip></Space>} okText={imp.update?'确认修改':'确定'} open={importOpen} centered closable={false} onOk={runImport} onCancel={() => setImportOpen(false)} width={416} className="tight-form rule-import" destroyOnClose>
         <Field label="入口">
           <Select style={{ width: '100%' }} options={inOpts} value={imp.in_group_id} onChange={(v) => setImp({ ...imp, in_group_id: v, out_group_id: outOptsFor(v)[0]?.value ?? 0 })} />
         </Field>
-        {imp.in_group_id && (
+        {!imp.update && imp.in_group_id && (
           <Field label="出口">
             <Select style={{ width: '100%' }} options={outOptsFor(imp.in_group_id)} value={imp.out_group_id} onChange={(v) => setImp({ ...imp, out_group_id: v })} />
           </Field>
         )}
+        {imp.update && <Alert style={{marginBottom:12}} type="warning" message="按所选入口和监听端口修改我的现有规则。未匹配的行不会新增，未填写的字段保留。"/>}
         <Field label="批量规则">
-          <Input.TextArea rows={6} placeholder="粘贴导出的 JSON，或一行一条规则。空行会被忽略。" value={imp.lines} onChange={(e) => setImp({ ...imp, lines: e.target.value })} />
+          <Input.TextArea rows={6} placeholder="支持逐行 JSON、JSON 数组和旧版规则。缺少设备组时请先选择入口。" value={imp.lines} onChange={(e) => setImp({ ...imp, lines: e.target.value })} />
         </Field>
         <Collapse
           items={[
             {
               key: 'json',
-              label: 'JSON 设置',
-              children: (
-                <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-                  支持本站批量导出的 JSON 数组、nyanpass 每行一条的 JSON，以及名称#监听端口#目标地址#目标端口。
-                  <br />
-                  规则自带入口和出口时沿用规则的设置，否则使用上方所选设备组。JSON 的 listen_port 为 0 或旧格式的监听端口留空时随机分配。
-                </Typography.Paragraph>
-              ),
+              label: imp.update ? '批量导入（修改）使用说明' : 'JSON 设置',
+              children: imp.update ? '每行填写一条 JSON 规则或名称#监听端口#目标地址#目标端口，必须有监听端口。' : <>
+                <Input.TextArea rows={6} placeholder={'例如 {"dest_policy":"round","connection_limit":20}'} value={imp.defaults} onChange={(e) => setImp({...imp,defaults:e.target.value})}/>
+                <Typography.Text type="secondary">统一覆盖负载均衡、连接限制、代理协议、TLS 或暂停设置。迁移时可填写 <code>{'{"paused":true}'}</code>，核对后再启用。</Typography.Text>
+              </>,
             },
           ]}
         />
@@ -731,14 +780,16 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
 
       <Modal
         title={`批量导出（${selected.length ? '选中的规则' : '当前列表全部规则'}）`}
-        open={exportText !== null}
-        onCancel={() => setExportText(null)}
+        open={exportRows !== null}
+        onCancel={() => { setExportRows(null); setWithSecrets(false) }}
         footer={
           <Button type="primary" onClick={() => copyText(exportText ?? '').then(() => message.success('已复制'), () => message.error('复制失败，请手动复制'))}>
             复制
           </Button>
         }
       >
+        <p>逐行 JSON，包含暂停状态、规则分组和 TLS 设置。</p>
+        {hasSecrets && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="含自有证书的规则默认省略密钥，导入前需补齐。" description={<Space><Switch checked={withSecrets} onChange={setWithSecrets} />导出证书和私钥，仅限安全保存</Space>} />}
         <Input.TextArea rows={14} readOnly value={exportText ?? ''} style={{ fontFamily: 'monospace' }} />
       </Modal>
 
@@ -775,7 +826,6 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
               <Select allowClear style={{ width: '100%' }} options={outOptsFor(sw.in_group_id)} value={sw.out_group_id} onChange={(v) => setSw({ ...sw, out_group_id: v })} />
             </Field>
             <Collapse
-              defaultActiveKey={['adv']}
               items={[
                 {
                   key: 'adv',
@@ -792,10 +842,10 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
                           options={[{ value: 0, label: '关闭' }, { value: 1, label: '开启' }]}
                         />
                       </Field>
-                      <Field label="发送 Proxy Protocol" tip="连接目标时先发送 Proxy Protocol 头，把客户端真实 IP 告诉目标。目标必须开启了对应版本的 Proxy Protocol。仅对 TCP 生效。">
+                      <Field label="发送 Proxy Protocol" tip="连接目标时先发送 Proxy Protocol 头，把客户端真实 IP 告诉目标。目标必须支持对应协议。选择 TCP+UDP 时会为每个 UDP 报文加上 v2 头。">
                         <Select
                           allowClear style={{ width: '100%' }} value={sw.send_pp} onChange={(v) => setSw({ ...sw, send_pp: v })}
-                          options={[{ value: 0, label: '关闭' }, { value: 1, label: 'v1' }, { value: 2, label: 'v2' }]}
+                          options={sendOptions}
                         />
                       </Field>
                       <Field label="规则限速" tip="0 表示不限。与用户限速叠加，每个入口单独计算。">

@@ -1,6 +1,7 @@
+import { Reorder } from '../../components/Reorder'
 import { useCallback, useEffect, useState } from 'react'
 import { App as AntApp, Button, Card, Input, InputNumber, Modal, Popconfirm, Space, Table } from 'antd'
-import { DeleteOutlined, EditOutlined, FileAddOutlined, HolderOutlined, QuestionCircleOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, FileAddOutlined, QuestionCircleOutlined } from '@ant-design/icons'
 import { api, NamedGroup } from '../../api'
 import { errMsg } from '../../util'
 import { Field } from '../../components/ui'
@@ -22,6 +23,12 @@ export default function AdminUserGroups() {
   }, [message])
   useEffect(() => { load() }, [load])
 
+  const saveOrder = async (rows: NamedGroup[]) => {
+    try {
+      await api('PUT', '/admin/kv/usergroup_order', rows.map((g) => g.id))
+      setGroups(rows)
+    } catch (e) { message.error(errMsg(e)) }
+  }
   const save = async () => {
     if (!d) return
     try {
@@ -55,7 +62,7 @@ export default function AdminUserGroups() {
       <Table
         rowKey="id" pagination={false} dataSource={groups} loading={loading}
         columns={[
-          { title: '排序', render: () => <HolderOutlined style={{ cursor: 'grab', color: '#999' }} /> },
+          { title: '排序', render: (_, row) => <Reorder name="usergroups" rows={groups} row={row} onMove={saveOrder} /> },
           { title: '用户组 ID', dataIndex: 'id' },
           { title: '名称', dataIndex: 'name' },
           { title: '用户数量', dataIndex: 'users' },

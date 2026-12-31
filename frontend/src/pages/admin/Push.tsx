@@ -81,7 +81,7 @@ export default function AdminPush() {
             ]}
           />
         </Card>
-        <div style={{ textAlign: 'right' }}><Button type="primary" onClick={save}>保 存</Button></div>
+        <div style={{ textAlign: 'right' }}><Button type="primary" onClick={save}>保存离线通知配置</Button></div>
       </Card>
     </>
   )

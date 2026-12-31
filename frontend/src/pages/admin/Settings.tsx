@@ -1,12 +1,16 @@
+import NodeAddress from './NodeAddress'
+import PanelHA from './PanelHA'
+import { Reorder } from '../../components/Reorder'
 import { useState } from 'react'
 import { App as AntApp, Button, Card, Input, InputNumber, Modal, Select, Space, Switch, Table } from 'antd'
-import { DeleteOutlined, EditOutlined, FileAddOutlined, HolderOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, FileAddOutlined } from '@ant-design/icons'
 import { useKV } from '../../api'
 import { useAuth } from '../../App'
 import { errMsg } from '../../util'
 import { Field, SettingRow } from '../../components/ui'
 
 interface SiteCfg {
+  node_mirrors?: string; node_overseas?: string
   title: string; allow_register: boolean; register_policy: number; register_captcha_policy: number
   allow_user_egress: boolean; allow_looking_glass: boolean; diagnose_hide_ip: number; theme_policy: number
   bg_landscape: string; bg_portrait: string; notice: string
@@ -68,18 +72,32 @@ export default function AdminSettings() {
           <Select style={{ width: '100%' }} value={s.register_policy} onChange={(v) => setS({ register_policy: v })} options={opts('无限制', '不允许邀请注册', '仅开放邀请注册')} />
         </SettingRow>
         <SettingRow name="注册验证码">
-          <Select style={{ width: '100%' }} value={s.register_captcha_policy} onChange={(v) => setS({ register_captcha_policy: v })} options={opts('无', '交互认证')} />
+          <Select style={{ width: '100%' }} value={s.register_captcha_policy} onChange={(v) => setS({ register_captcha_policy: v })} options={opts('无', '图形验证码')} />
         </SettingRow>
         <SettingRow name="允许用户自带出口（单端隧道）"><Switch style={{ marginLeft: 28 }} checked={s.allow_user_egress} onChange={(v) => setS({ allow_user_egress: v })} /></SettingRow>
         <SettingRow name="允许 Looking Glass"><Switch style={{ marginLeft: 28 }} checked={s.allow_looking_glass} onChange={(v) => setS({ allow_looking_glass: v })} /></SettingRow>
         <SettingRow name="诊断结果隐藏 IP">
           <Select style={{ width: '100%' }} value={s.diagnose_hide_ip} onChange={(v) => setS({ diagnose_hide_ip: v })} options={opts('不隐藏', '对非管理员用户隐藏', '对所有用户隐藏')} />
         </SettingRow>
-        <SettingRow name="主题策略" tip="目前只有经典主题，此项只保存不生效。">
+        <SettingRow name="主题策略" tip="优先显示模式允许用户从右上角的主题按钮切换外观。">
           <Select style={{ width: '100%' }} value={s.theme_policy} onChange={(v) => setS({ theme_policy: v })} options={opts('仅允许经典主题', '仅允许透明主题', '优先显示经典主题', '优先显示透明主题')} />
         </SettingRow>
         <SettingRow name="透明主题背景图 URL （横屏视角）"><Input value={s.bg_landscape} onChange={(e) => setS({ bg_landscape: e.target.value })} /></SettingRow>
         <SettingRow name="透明主题背景图 URL （竖屏视角）"><Input value={s.bg_portrait} onChange={(e) => setS({ bg_portrait: e.target.value })} /></SettingRow>
+        {saveBtn(() => site.save(s))}
+      </Card>
+
+      <PanelHA />
+      <NodeAddress />
+
+      <Card title="节点下载线路">
+        <SettingRow name="备用镜像">
+          <Input.TextArea autoSize={{ minRows: 2, maxRows: 6 }} placeholder="https://mirror.example.com" value={s.node_mirrors} onChange={(e) => setS({ node_mirrors: e.target.value })} />
+        </SettingRow>
+        <SettingRow name="海外主线路">
+          <Input placeholder="https://overseas.example.com" value={s.node_overseas} onChange={(e) => setS({ node_overseas: e.target.value })} />
+        </SettingRow>
+        <p>每行一个公开的 HTTPS 站点地址，最多 6 个备用镜像。镜像需同步本面板的 /download/ 文件。留空时仅使用当前面板。</p>
         {saveBtn(() => site.save(s))}
       </Card>
 
@@ -99,7 +117,7 @@ export default function AdminSettings() {
         <Table
           rowKey="name" pagination={false} dataSource={pay.value.channels} style={{ marginBottom: 14 }}
           columns={[
-            { title: '排序', width: 175, render: () => <HolderOutlined style={{ cursor: 'grab', color: '#999' }} /> },
+            { title: '排序', width: 175, render: (_, row) => <Reorder name="settings" rows={pay.value.channels} row={row} onMove={(channels) => pay.setValue({ ...pay.value, channels })} /> },
             { title: '类型', dataIndex: 'type' },
             { title: '名称', dataIndex: 'name' },
             { title: '是否启用', dataIndex: 'enabled', render: (v: boolean) => (v ? 'True' : 'False') },
@@ -139,7 +157,7 @@ export default function AdminSettings() {
           <>
             <Field label="名称"><Input placeholder="名称不能重复，且不能为空。" value={ch.v.name} onChange={(e) => setCh({ ...ch, v: { ...ch.v, name: e.target.value } })} /></Field>
             <Field label="类型">
-              <Select style={{ width: '100%' }} value={ch.v.type} onChange={(v) => setCh({ ...ch, v: { ...ch.v, type: v } })} options={['epay', 'epusdt', 'tokenpay', 'cyber', 'cryptomus'].map((v) => ({ value: v, label: v }))} />
+              <Select style={{ width: '100%' }} value={ch.v.type} onChange={(v) => setCh({ ...ch, v: { ...ch.v, type: v } })} options={['epay', 'epusdt', 'tokenpay', 'cryptomus'].map((v) => ({ value: v, label: v }))} />
             </Field>
             <Field label="启用" inline><Switch checked={ch.v.enabled} onChange={(v) => setCh({ ...ch, v: { ...ch.v, enabled: v } })} /></Field>
             <Field label="URL" tip="支付网关的完整接口地址，不能只填域名。"><Input value={ch.v.url} onChange={(e) => setCh({ ...ch, v: { ...ch.v, url: e.target.value } })} /></Field>

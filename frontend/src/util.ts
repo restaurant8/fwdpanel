@@ -65,3 +65,23 @@ export async function copyText(text: string): Promise<void> {
   }
   if (!ok) throw new Error('浏览器不允许复制')
 }
+
+export function remoteHTTPPanel(origin = window.location.origin) {
+  const { protocol, hostname } = new URL(origin)
+  return protocol === 'http:' && !/^(localhost|127\.[\d.]+|\[::1\])$/i.test(hostname)
+}
+
+// YAML 接受 JSON 双引号字符串，避免把全数字密钥或含特殊字符的值当成其他类型。
+export function nodeYAML(group: { type: string; token: string }, origin = window.location.origin) {
+  return [
+    `base-url: ${JSON.stringify(origin)}`,
+    `token: ${JSON.stringify(group.token)}`,
+    `is-outbound: ${group.type === 'out'}`,
+    'enable-terminal: false',
+  ].join('\n') + '\n'
+}
+
+export function groupJSON(raw: string) {
+  try { return JSON.stringify(JSON.parse(raw || '{}'), null, 2) }
+  catch { return raw }
+}

@@ -1,21 +1,26 @@
 package main
 
 import (
-	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // bucket 是一个令牌桶，rate 为字节/秒，0 表示不限速。最多攒 1 秒的突发量。
 type bucket struct {
-	mu     sync.Mutex
-	rate   float64
-	tokens float64
-	last   time.Time
+	enabled atomic.Bool
+	mu      sync.Mutex
+	rate    float64
+	tokens  float64
+	last    time.Time
 }
 
 // wait 消耗 n 字节的额度，额度不够时睡到补足为止。
 func (b *bucket) wait(n int) {
+	// 不限速时不与同一用户的其他会话争锁。开关在同步时随实际速率更新。
+	if !b.enabled.Load() {
+		return
+	}
 	b.mu.Lock()
 	if b.rate <= 0 {
 		b.mu.Unlock()
@@ -44,6 +49,7 @@ func (b *bucket) setRate(r float64) {
 	b.mu.Lock()
 	if b.rate != r {
 		b.rate, b.tokens, b.last = r, 0, time.Time{}
+		b.enabled.Store(r > 0)
 	}
 	b.mu.Unlock()
 }
@@ -58,15 +64,19 @@ func (p *limPair) dir(up bool) *bucket {
 	return &p.down
 }
 
+type limitKey struct {
+	id   uint
+	user bool
+}
+
 var (
 	limMu    sync.Mutex
-	limiters = map[string]*limPair{}
+	limiters = map[limitKey]*limPair{}
 )
 
 // limiter 返回某个 key（用户或规则）的限速器，并把速率更新为最新值。
 // 同一个 key 始终是同一个对象，所以改速率对已有连接立即生效。
-func limiter(kind string, id uint, rate int64) *limPair {
-	key := fmt.Sprintf("%s:%d", kind, id)
+func limiter(key limitKey, rate int64) *limPair {
 	limMu.Lock()
 	p := limiters[key]
 	if p == nil {
@@ -77,6 +87,31 @@ func limiter(kind string, id uint, rate int64) *limPair {
 	p.up.setRate(float64(rate))
 	p.down.setRate(float64(rate))
 	return p
+}
+
+// 只在发布配置时绑定共享桶。旧连接即使很晚才完成握手，也不能把最新速率改回去。
+func bindLimits(c *ruleCfg) []*limPair {
+	return []*limPair{
+		limiter(limitKey{id: c.UserID, user: true}, c.UserSpeed),
+		limiter(limitKey{id: c.ID}, c.RuleSpeed),
+	}
+}
+
+func trimLimits(want map[uint]*ruleCfg) {
+	limMu.Lock()
+	defer limMu.Unlock()
+	if len(limiters) <= len(want) {
+		return
+	}
+	users := make(map[uint]bool, len(want))
+	for _, c := range want {
+		users[c.UserID] = true
+	}
+	for k := range limiters {
+		if (k.user && !users[k.id]) || (!k.user && want[k.id] == nil) {
+			delete(limiters, k)
+		}
+	}
 }
 
 // ---------- 用户连接数限制 ----------

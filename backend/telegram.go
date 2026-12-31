@@ -240,7 +240,8 @@ func (p *pushConfig) graceFor(groupID uint) time.Duration {
 }
 
 func watchLoop() {
-	for range time.Tick(15 * time.Second) {
+	for now := range time.Tick(15 * time.Second) {
+		pruneStaleLive(now)
 		cfg := loadPush()
 		if !cfg.TGEnabled || cfg.BotToken == "" {
 			continue
