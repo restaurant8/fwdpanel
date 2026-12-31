@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../api'
 import { errMsg } from '../../util'
 import { alignHistory, Catalog, HistoryData } from './historyMetrics'
+import { useVisibleInterval } from './useVisibleInterval'
 
 export function readCatalog(value: Catalog) {
   if (!value?.now || !Array.isArray(value.nodes) || !Array.isArray(value.routes)
@@ -45,29 +46,24 @@ export function useHistoryRequest<T, R>(path: string, read: (value: T, path: str
       if (controller === request.current) request.current = undefined
     }
   }, [path, read])
-  useEffect(() => {
-    void refresh()
-    return () => {
-      request.current?.abort()
-      request.current = undefined
-    }
-  }, [refresh])
-  useEffect(() => {
-    if (!auto || !path) return
-    const visible = () => { if (!document.hidden) void refresh() }
-    const timer = setInterval(visible, interval)
-    document.addEventListener('visibilitychange', visible)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', visible)
-    }
-  }, [auto, path, interval, refresh])
-  const current: Result<R> = path && result.path === path ? result : { path, loading: !!path }
-  // 保存配置后不能复用尚未返回的旧快照。
-  const reload = () => {
+  const cancel = useCallback(() => {
     request.current?.abort()
     request.current = undefined
+  }, [])
+  useEffect(() => {
+    if (!document.hidden || !auto) void refresh()
+    return cancel
+  }, [refresh, cancel])
+  useVisibleInterval(refresh, auto && path ? interval : 0)
+  const current: Result<R> = path && result.path === path ? result : { path, loading: !!path }
+  // 保存配置后不能复用尚未返回的旧快照。
+  const reload = useCallback(() => {
+    cancel()
     void refresh()
+  }, [cancel, refresh])
+  const accept = (data: R) => {
+    cancel()
+    setResult({ path, data, loading: false })
   }
-  return { ...current, refresh, reload }
+  return { ...current, refresh, reload, accept }
 }

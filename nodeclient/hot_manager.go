@@ -215,6 +215,7 @@ func runManager(enabled bool, panel, uid string) bool {
 						continue
 					}
 				}
+				original := safeInstall(exe)
 				next, stop := validateManaged(exe, uid, raw, fd, current.done, signals)
 				if stop {
 					return true
@@ -222,6 +223,23 @@ func runManager(enabled bool, panel, uid string) bool {
 				if next != nil {
 					retired, drained = current, current.done
 					current = next
+				} else if !current.resumed(raw) {
+					// 候选已经被回收。原进程可能在退役后丢失了确认或意外
+					// 退出，必须先确认它停止，再用恢复过的原程序重新接管。
+					current.close()
+					current = nil
+					if !sameInstall(exe, original) {
+						log.Fatal("无法确认已恢复的原节点程序，已停止接管")
+					}
+					var trial upgradeTrial
+					if json.Unmarshal([]byte(raw), &trial) == nil && serviceID.MatchString(trial.ID) {
+						os.Setenv(rollbackEnv, trial.ID+" handoff")
+					}
+					current, err = spawnManaged(exe, uid, "", nil)
+					os.Unsetenv(rollbackEnv)
+					if err != nil {
+						log.Fatal("恢复原节点进程失败")
+					}
 				}
 				continue
 			}
@@ -253,6 +271,65 @@ func runManager(enabled bool, panel, uid string) bool {
 			retired = nil
 			if err := syscall.Exec(exe, os.Args, append(os.Environ(), envVar)); err != nil {
 				log.Fatal("节点无法重新启动")
+			}
+		}
+	}
+}
+
+// 仅接受本次旧进程的明确回执。失败时两个候选都不得继续持有监听。
+func (p *managedProcess) resumed(raw string) bool {
+	var t upgradeTrial
+	if json.Unmarshal([]byte(raw), &t) != nil || !serviceID.MatchString(t.ID) {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	case msg, ok := <-p.messages:
+		return ok && msg == "resumed "+t.ID
+	case <-time.After(handoffPhase + handoffGrace):
+		return false
+	}
+}
+
+// 旧进程先关闭监听、发出快照，候选再经看护确认。只要尚未收到
+// activate，候选的接收门就不会开放。写入命令不能证明对方已接管，
+// 还要等候选明确确认监听已开放，才可以删除备份。
+func (p *managedProcess) activate() bool {
+	sent := false
+	timer := time.NewTimer(handoffPhase + handoffGrace)
+	defer timer.Stop()
+	for {
+		select {
+		case <-p.done:
+			return false
+		case <-timer.C:
+			return false
+		case msg, ok := <-p.messages:
+			if !ok {
+				return false
+			}
+			switch msg {
+			case "ready":
+				continue
+			case "retired":
+				if sent {
+					return false
+				}
+				if _, err := p.commands.WriteString("activate\n"); err != nil {
+					return false
+				}
+				sent = true
+				timer.Reset(handoffPhase + handoffGrace)
+			case "activated":
+				select {
+				case <-p.done:
+					return false
+				default:
+					return sent
+				}
+			default:
+				return false
 			}
 		}
 	}
@@ -304,12 +381,12 @@ func validateManaged(exe, uid, raw string, peer *os.File, oldDone <-chan struct{
 			case "ready":
 				if w.ready(now) && !preparing {
 					preparing = true
-					if _, err := p.commands.WriteString("prepare\n"); err != nil {
+					if _, err := p.commands.WriteString("prepare2\n"); err != nil {
 						return nil, false
 					}
 				}
 			case "prepared":
-				if !preparing || w.first.IsZero() || t.promote(exe, old, next, p.commands) != "" {
+				if !preparing || w.first.IsZero() || t.promote(exe, old, next, p.commands, p.activate) != "" {
 					return nil, false
 				}
 				return p, false

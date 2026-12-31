@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"strings"
 
@@ -37,6 +39,9 @@ type ruleTLS struct {
 
 // 两种 PEM 表示均可导入，存储时归一为字符串。
 func (t *ruleTLS) UnmarshalJSON(raw []byte) error {
+	if len(raw) > 192<<10 {
+		return fmt.Errorf("TLS 配置过大")
+	}
 	type plain ruleTLS
 	var v struct {
 		*plain
@@ -106,6 +111,14 @@ func checkRuleTLS(t *ruleTLS, in *DeviceGroup, owner *User) error {
 		return fmt.Errorf("入口「%s」只允许管理员配置 TLS 入站", in.Name)
 	}
 	if t != nil {
+		if len(t.Cert) > 64<<10 || len(t.Key) > 32<<10 || len(t.SNI) > 4096 || len(t.OriginName) > 253 || len(t.ALPN) > 32 || len(t.Shape) > 32 {
+			return fmt.Errorf("TLS 配置超出限制，证书链最大 64 KiB，私钥最大 32 KiB")
+		}
+		for _, p := range t.ALPN {
+			if len(p) == 0 || len(p) > 255 {
+				return fmt.Errorf("ALPN 长度需在 1 到 255 字节之间")
+			}
+		}
 		if t.OriginName != "" && !t.OriginTLS {
 			return fmt.Errorf("请先启用 TLS 回源")
 		}
@@ -137,9 +150,44 @@ func checkRuleTLS(t *ruleTLS, in *DeviceGroup, owner *User) error {
 		return fmt.Errorf("TLS 入站: 证书和私钥要么都填，要么都不填")
 	}
 	if t.Cert != "" {
-		if _, err := tls.X509KeyPair([]byte(t.Cert), []byte(t.Key)); err != nil {
-			return fmt.Errorf("TLS 入站: 证书或私钥无效: %v", err)
+		cert, ok := rulePEM(t.Cert, false)
+		key, valid := rulePEM(t.Key, true)
+		if !ok || !valid {
+			return fmt.Errorf("TLS 入站: 请只粘贴 PEM 证书链和对应的单个私钥")
 		}
+		if _, err := tls.X509KeyPair([]byte(cert), []byte(key)); err != nil {
+			return fmt.Errorf("TLS 入站: 证书或私钥无效")
+		}
+		t.Cert, t.Key = cert, key
 	}
 	return nil
+}
+
+// 只存储证书链或单把私钥。拒绝额外文本和 PEM 头，避免将无关私密内容分发到所有节点。
+func rulePEM(value string, private bool) (string, bool) {
+	data := bytes.TrimSpace([]byte(value))
+	var result bytes.Buffer
+	for count := 0; len(data) > 0; count++ {
+		if count >= 12 || private && count != 0 || !bytes.HasPrefix(data, []byte("-----BEGIN ")) {
+			return "", false
+		}
+		b, rest := pem.Decode(data)
+		if b == nil || len(b.Headers) != 0 || bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
+			return "", false
+		}
+		if private {
+			switch b.Type {
+			case "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY":
+			default:
+				return "", false
+			}
+		} else if b.Type != "CERTIFICATE" {
+			return "", false
+		}
+		if pem.Encode(&result, b) != nil {
+			return "", false
+		}
+		data = bytes.TrimSpace(rest)
+	}
+	return result.String(), result.Len() > 0
 }

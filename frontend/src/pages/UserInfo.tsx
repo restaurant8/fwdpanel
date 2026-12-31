@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { App as AntApp, Button, Card, Input, Switch, Typography } from 'antd'
 import { DisconnectOutlined, LinkOutlined, LockOutlined, PlusCircleOutlined, SettingOutlined, SyncOutlined } from '@ant-design/icons'
-import { api, NamedGroup, Plan } from '../api'
+import { api, NamedGroup, Plan, setToken } from '../api'
 import { useAuth } from '../App'
 import { errMsg, fmtTime, fmtTraffic } from '../util'
 
@@ -33,7 +33,7 @@ export default function UserInfo() {
     modal.confirm({
       title: `续费套餐「${plan?.name}」？`,
       content: `将从钱包余额扣除 ${plan?.price} 元（当前余额 ${user.balance} 元），到期时间顺延一个周期，已用流量清零。`,
-      onOk: () => act(() => api('POST', '/shop/renew'), '续费成功'),
+      onOk: () => act(() => api('POST', '/shop/renew', { plan_id: plan?.id, expected_price: plan?.price }), '续费成功'),
     })
   const bindTG = async () => {
     try {
@@ -62,10 +62,14 @@ export default function UserInfo() {
     // 新密码留空则随机生成
     const next = pw.next || Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => b.toString(36)).join('').slice(0, 14)
     try {
-      await api('POST', '/user/password', { old: pw.old, new: next })
+      const updated = await api<{ token: string }>('POST', '/user/password', { old: pw.old, new: next })
+      setToken(updated.token)
       setPw({ old: '', next: '', again: '' })
       if (pw.next) message.success('密码已重置')
-      else message.success({ content: `密码已重置为: ${next}（请立即保存，只显示这一次）`, duration: 15 })
+      else modal.success({
+        title: '请保存新密码', okText: '我已保存',
+        content: <><Typography.Paragraph code copyable>{next}</Typography.Paragraph>只显示一次。复制后请及时清理剪贴板。</>,
+      })
     } catch (e) {
       message.error(errMsg(e))
     }
@@ -102,10 +106,10 @@ export default function UserInfo() {
         {row('钱包余额', `${user.balance} 元`, <Button icon={<PlusCircleOutlined />} onClick={() => nav('/shop')}>充值</Button>)}
         {row(
           'Telegram 关联',
-          user.tg_chat_id || 0,
+          user.tg_bound ? '已关联' : '未关联',
           <>
             <Button icon={<LinkOutlined />} disabled={!site.tg_enabled} onClick={bindTG}>关联</Button>
-            <Button danger icon={<DisconnectOutlined />} disabled={!user.tg_chat_id} onClick={() => act(() => api('POST', '/user/telegram/unbind'), '已取消关联')}>取消关联</Button>
+            <Button danger icon={<DisconnectOutlined />} disabled={!user.tg_bound} onClick={() => act(() => api('POST', '/user/telegram/unbind'), '已取消关联')}>取消关联</Button>
           </>,
         )}
         <div className="info-row" style={{ marginBottom: inv?.enabled ? 14 : 0 }}>
@@ -141,7 +145,7 @@ export default function UserInfo() {
           <Switch checked={user.auto_renew} onChange={setAutoRenew} />
         </div>
         <Typography.Title level={4}>重置密码</Typography.Title>
-        <div className="quote">如果您的密码已泄漏，可以在这里重置。重置操作会强制下线您在其他地方的登录。</div>
+        <div className="quote">如果您的密码已泄漏，可以在这里重置。重置后会撤销原登录凭据、探针 API 密钥和在线终端，仅当前页面获得新凭据。</div>
         <div style={{ maxWidth: 530, display: 'flex', flexDirection: 'column', gap: 24, marginTop: 32 }}>
           <Input.Password prefix={<LockOutlined />} placeholder="当前密码" autoComplete="current-password" value={pw.old} onChange={(e) => setPw({ ...pw, old: e.target.value })} visibilityToggle={false} />
           <Input.Password prefix={<LockOutlined />} placeholder="新密码，留空随机生成。" autoComplete="new-password" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} visibilityToggle={false} />

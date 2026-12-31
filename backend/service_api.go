@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func handleServices(c *gin.Context) {
@@ -80,8 +81,18 @@ func saveServicePolicy(tx *gorm.DB, n Node, p ServicePolicy, actor string, now i
 	}
 	p.NodeID, p.GroupID, p.ChangedAt = n.ID, n.GroupID, now
 	p.Revision++
-	if err := tx.Save(&p).Error; err != nil {
-		return p, err
+	var write *gorm.DB
+	if current.NodeID == 0 {
+		write = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&p)
+	} else {
+		write = tx.Model(&ServicePolicy{}).Where("node_id=? AND group_id=? AND revision=?", n.ID, n.GroupID, current.Revision).
+			Select("enabled", "auto_restart", "revision", "changed_at", "hold_sec", "verify_sec", "cooldown_sec", "max_per_hour").Updates(&p)
+	}
+	if write.Error != nil {
+		return p, write.Error
+	}
+	if write.RowsAffected != 1 {
+		return p, errServiceConflict
 	}
 	job := newServiceJob(n, "policy", actor, now)
 	job.Revision, job.State, job.Reason = p.Revision, "succeeded", "管理员更新自愈策略"
@@ -125,6 +136,7 @@ func handleServicePolicy(c *gin.Context) {
 		return err
 	})
 	serviceMu.Unlock()
+	serviceWake.afterCommit(err)
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		fail(c, 404, "节点不存在或不可见")
@@ -150,6 +162,8 @@ func manualService(tx *gorm.DB, u *User, id uint, cmd serviceCommand, now int64)
 			return serviceDispatch{}, msg, nil
 		}
 		d, err := reserveService(tx, r, cmd, u.Username, false, now)
+		d.operatorID = u.ID
+		serviceWake.afterCommit(err)
 		return d, "", err
 	}
 	return serviceDispatch{}, "", gorm.ErrRecordNotFound

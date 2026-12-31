@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -39,7 +40,7 @@ func (p *peekConn) CloseWrite() error {
 	return p.Conn.Close()
 }
 
-var httpMethods = []string{"GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "CONNECT ", "PATCH "}
+var httpMethods = []string{"GET ", "TRACE ", "PRI ", "PROPFIND ", "PROPPATCH ", "MKCOL ", "MOVE ", "COPY ", "LOCK ", "UNLOCK ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "CONNECT ", "PATCH "}
 
 // sniff 返回识别出的协议（socks / http / tls / 空）、域名和 HTTP 路径。
 func sniff(data []byte) (proto, host, path string) {
@@ -81,13 +82,74 @@ func sniff(data []byte) (proto, host, path string) {
 	return "", "", ""
 }
 
-// tlsSNI 从 ClientHello 里取出 SNI，取不到返回空。
+// 只在需要域名或 TLS 版本时解析握手。Peek 不消费业务数据，跨 Record 的
+// 片段仅在首个握手消息完整前临时拼接，超过原有预读窗口即拒绝。
+func peekHandshake(r *bufio.Reader, kind byte) ([]byte, bool) {
+	var joined []byte
+	for pos := 0; pos+5 <= r.Size(); {
+		h, err := r.Peek(pos + 5)
+		if err != nil || h[pos] != 22 || h[pos+1] != 3 || h[pos+2] > 4 {
+			return nil, false
+		}
+		size := int(binary.BigEndian.Uint16(h[pos+3:]))
+		pos += 5
+		if size == 0 || size > r.Size()-pos {
+			return nil, false
+		}
+		raw, err := r.Peek(pos + size)
+		if err != nil {
+			return nil, false
+		}
+		part := raw[pos:]
+		pos += size
+		if joined == nil {
+			joined = part
+		} else {
+			joined = append(joined, part...)
+		}
+		if joined[0] != kind {
+			return nil, false
+		}
+		if len(joined) >= 4 {
+			end := 4 + (int(joined[1])<<16 | int(joined[2])<<8 | int(joined[3]))
+			if end > r.Size()-5 {
+				return nil, false
+			}
+			if end <= len(joined) {
+				return joined[:end], true
+			}
+		}
+		if pos == 5+size {
+			joined = bytes.Clone(joined)
+		}
+	}
+	return nil, false
+}
+
 func tlsSNI(b []byte) string {
-	// 记录头(5) + 握手头(4) + 版本(2) + 随机数(32)
-	if len(b) < 43 || b[5] != 0x01 {
+	if len(b) < 5 {
 		return ""
 	}
-	p := 43
+	n := int(binary.BigEndian.Uint16(b[3:]))
+	if n+5 > len(b) {
+		return ""
+	}
+	if n >= 4 && 4+(int(b[6])<<16|int(b[7])<<8|int(b[8])) <= n {
+		return helloSNI(b[5 : 5+n])
+	}
+	body, ok := peekHandshake(bufio.NewReaderSize(bytes.NewReader(b), min(4096, len(b))), 1)
+	if !ok {
+		return ""
+	}
+	return helloSNI(body)
+}
+
+func helloSNI(b []byte) string {
+	// 握手头(4) + 版本(2) + 随机数(32)
+	if len(b) < 38 || b[0] != 1 {
+		return ""
+	}
+	p := 38
 	skip := func(lenBytes int) bool {
 		if p+lenBytes > len(b) {
 			return false
@@ -116,7 +178,7 @@ func tlsSNI(b []byte) string {
 		}
 		if typ == 0 && l >= 5 { // server_name: 列表长度(2) 类型(1) 名字长度(2) 名字
 			n := int(b[p+3])<<8 | int(b[p+4])
-			if p+5+n <= end {
+			if b[p+2] == 0 && p+5+n <= p+l {
 				return strings.ToLower(string(b[p+5 : p+5+n]))
 			}
 			return ""
@@ -135,9 +197,28 @@ func suffixMatch(list []string, s string) bool {
 	return false
 }
 
+func hostMatch(list []string, host string) bool {
+	for _, domain := range list {
+		domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+		domain = strings.TrimPrefix(domain, "*.")
+		if domain != "" && (host == domain || strings.HasSuffix(host, "."+domain)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *filterCfg) permitsHost(host string) bool {
-	host = strings.ToLower(host)
-	return (len(f.AllowedHost) == 0 || suffixMatch(f.AllowedHost, host)) && !suffixMatch(f.BlockedHost, host)
+	host = strings.TrimRight(strings.ToLower(host), ".")
+	return (len(f.AllowedHost) == 0 || hostMatch(f.AllowedHost, host)) && !hostMatch(f.BlockedHost, host)
+}
+func (f *filterCfg) blocks(proto string) bool {
+	for _, p := range f.BlockedProtocol {
+		if strings.EqualFold(proto, p) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -252,8 +333,18 @@ func (pc *peekConn) checkHeader(f *filterCfg) bool {
 			return false
 		}
 	}
+	if scan.invalid {
+		return false
+	}
+	if len(data) >= 6 && data[0] == 22 && data[1] == 3 && (len(f.BlockedHost) > 0 || len(f.AllowedHost) > 0) {
+		if f.blocks("tls") || (!waiting && pc.SetReadDeadline(time.Now().Add(sniffHeaderTimeout)) != nil) {
+			return false
+		}
+		body, ok := peekHandshake(pc.r, 1)
+		return ok && f.permitsHost(helloSNI(body))
+	}
 	proto, host, path := sniff(data)
-	return (proto == "" || !suffixMatch(f.BlockedProtocol, proto)) && f.permitsHost(host) &&
+	return (proto == "" || !f.blocks(proto)) && f.permitsHost(host) &&
 		(path == "" || !suffixMatch(f.BlockedPath, strings.ToLower(path)))
 }
 
@@ -263,20 +354,20 @@ func (f *filterCfg) needHeader(data []byte, scan *httpHeaderScan) bool {
 	host := len(f.AllowedHost) > 0 || len(f.BlockedHost) > 0
 	switch data[0] {
 	case 4:
-		return suffixMatch(f.BlockedProtocol, "socks") && (n < 2 || ((data[1] == 1 || data[1] == 2) && n < 8))
+		return f.blocks("socks") && (n < 2 || ((data[1] == 1 || data[1] == 2) && n < 8))
 	case 5:
-		return suffixMatch(f.BlockedProtocol, "socks") && (n < 2 || n < 2+int(data[1]))
+		return f.blocks("socks") && (n < 2 || n < 2+int(data[1]))
 	case 0x16:
-		blockTLS := suffixMatch(f.BlockedProtocol, "tls")
+		blockTLS := f.blocks("tls")
 		if !(host || blockTLS) || (n >= 2 && data[1] != 3) {
 			return false
 		}
 		if n < 6 {
 			return true
 		}
-		return !blockTLS && n < 5+(int(data[3])<<8|int(data[4]))
+		return false // 按需由 peekHandshake 一次读取完整的跨记录握手
 	}
-	blockHTTP := suffixMatch(f.BlockedProtocol, "http")
+	blockHTTP := f.blocks("http")
 	if !host && !blockHTTP && len(f.BlockedPath) == 0 {
 		return false
 	}
@@ -296,7 +387,10 @@ func (f *filterCfg) needHeader(data []byte, scan *httpHeaderScan) bool {
 }
 
 // Peek 的数据只会增长。分段到达时沿用上次的搜索位置，保留可能跨段的回车。
-type httpHeaderScan struct{ line, next int }
+type httpHeaderScan struct {
+	line, next        int
+	seenHost, invalid bool
+}
 
 func (s *httpHeaderScan) needMore(data []byte, host bool) bool {
 	for {
@@ -309,10 +403,22 @@ func (s *httpHeaderScan) needMore(data []byte, host bool) bool {
 		if !host || end == s.line {
 			return false
 		}
-		// 完整的 Host 行已足够核对路径和域名，无须等待后续的大字段。
-		name, _, found := bytes.Cut(data[s.line:end], []byte(":"))
-		if found && bytes.EqualFold(name, []byte("Host")) {
-			return false
+		// 必须见到空行才算完整，重复或含歧义的 Host 不交给下游自行选择。
+		if s.line != 0 {
+			line := data[s.line:end]
+			name, value, found := bytes.Cut(line, []byte(":"))
+			if !found || len(name) == 0 || len(bytes.TrimSpace(name)) != len(name) {
+				s.invalid = true
+				return false
+			}
+			if bytes.EqualFold(name, []byte("Host")) {
+				v := bytes.TrimSpace(value)
+				if s.seenHost || len(v) == 0 || bytes.ContainsAny(v, " ,\t\r\n") {
+					s.invalid = true
+					return false
+				}
+				s.seenHost = true
+			}
 		}
 		s.line, s.next = end+2, end+2
 	}

@@ -14,12 +14,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var version = "0.23.0"
+var version = "0.24.1-dev"
 
 // localTunnelPort 是启动参数 -tunnel-port 指定的出口隧道端口，0 表示用设备组的设置。
 var localTunnelPort int
@@ -29,6 +30,7 @@ type tunnelOptions struct {
 	ALPN []string `json:"alpn"`
 }
 type outCfg struct {
+	NonceHello   bool `json:"nonce_hello,omitempty"`
 	peers        *peerPins
 	Schedule     string         `json:"schedule"`
 	NodeIDs      []uint         `json:"node_ids"`
@@ -52,6 +54,7 @@ type outCfg struct {
 }
 
 type ruleCfg struct {
+	PublicOnly   bool       `json:"public_only,omitempty"`
 	limits       []*limPair // 入口发布的本地速率桶，不进入同步或恢复数据
 	TLSFromGroup uint       `json:"tls_from_group,omitempty"`
 	fromPeers    *peerPins
@@ -206,6 +209,11 @@ func loadUID(path string) string {
 	return uid
 }
 
+// 显式通信代理可能隐藏节点公网地址，不能另行直连第三方探测服务。
+func skipPublicProbe() bool {
+	return os.Getenv("LOCAL_DEMO") == "1" || os.Getenv("NO_PUBLIC_IP") == "1" || os.Getenv("NYA_PROXY") != ""
+}
+
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "--uninstall-worker" {
 		if err := runUninstallWorker(os.Args[2]); err != nil {
@@ -222,6 +230,7 @@ func main() {
 	hotUpgrade := flag.Bool("hot-upgrade", true, "允许滚动升级时交接 TCP 监听，需同时开启 enable-upgrade")
 	enableUpgrade := flag.Bool("enable-upgrade", false, "允许面板滚动升级本节点（默认关闭，仅 HTTPS 或本机面板）")
 	enableRestart := flag.Bool("enable-restart", false, "允许面板管理员重启本节点进程（默认关闭）")
+	enableUninstall := flag.Bool("enable-uninstall", false, "允许面板管理员远程卸载本节点（默认关闭，仅安装器托管的服务）")
 	enableTerm := flag.Bool("enable-terminal", false, "允许面板管理员通过在线终端在本机执行命令（以本进程的用户身份）")
 	weight := flag.Int("weight", 1, "（出口）负载均衡权重，默认 1")
 	advertise6 := flag.String("advertise6", "", "（出口）本机的 IPv6 地址，默认自动探测")
@@ -240,11 +249,27 @@ func main() {
 	flag.BoolVar(&ports.multi, "multi-listen", false, "为出口同时分配 Direct、WS 和 TLS 端口，仅启用组内选定的协议")
 	config := flag.String("config", "config.yml", "节点 YAML 配置")
 	preflight := flag.Bool("check-panel", false, "按通信代理设置检测面板后退出，不注册节点")
+	checkProxy := flag.Bool("check-proxy", false, "只检查环境变量 NYA_PROXY 的格式")
+	checkAddress := flag.Bool("check-address", false, "只检查环境变量 NODE_PANEL_URL 的格式")
 	showVersion := flag.Bool("version", false, "显示版本")
 	flag.Usage = func() { fmt.Fprintln(flag.CommandLine.Output(), "Version:", version); flag.PrintDefaults() }
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
+		return
+	}
+	// 本机菜单保存前使用实际解析器检查。避免把链接放进参数、日志或历史记录。
+	if *checkProxy || *checkAddress {
+		if *checkProxy {
+			if _, err := parsePanelProxy(os.Getenv("NYA_PROXY"), true); err != nil {
+				log.Fatal("通信代理链接格式无效")
+			}
+		}
+		if *checkAddress {
+			if origin, err := panelOverride(); err != nil || origin == "" {
+				log.Fatal("面板通信地址格式无效")
+			}
+		}
 		return
 	}
 	if err := loadEnv(); err != nil {
@@ -337,7 +362,7 @@ func main() {
 	if watchUpgrade(*enableUpgrade, address.base, uid) || runManager(*enableUpgrade && *hotUpgrade, address.base, uid) {
 		return
 	}
-	skipPublicIP := os.Getenv("LOCAL_DEMO") == "1" || os.Getenv("NO_PUBLIC_IP") == "1"
+	skipPublicIP := skipPublicProbe()
 	scope := recoveryScope(*outbound, checkRole, *revPort, local)
 	storeForPanel := func() *recoveryStore {
 		s, err := newRecoveryStore(*idFile, address.base+syncPath, *token, uid, scope, *recoveryTTL)
@@ -364,7 +389,7 @@ func main() {
 	in := newIngress()
 	out := &egress{}
 	svc := newService(in, out, *enableRestart)
-	ctl := &control{service: svc, url: address.base, token: *token, uid: uid, enableTerm: *enableTerm, in: in,
+	ctl := &control{service: svc, url: address.base, token: *token, uid: uid, enableTerm: *enableTerm, enableUninstall: *enableUninstall, in: in,
 		nudge: make(chan struct{}, 1), terms: map[string]*termSession{}}
 	ctl.configureUpgrade(*enableUpgrade)
 	var phases <-chan string
@@ -404,6 +429,7 @@ func main() {
 	var offline recoveryLease
 	// 当前地址已返回的授权立即生效并持久化，不能等待可能耗时数秒的
 	// 备用地址探测或迁移。切换成功后用新地址绑定、保存试同步的新授权。
+	var requestedHints uint64
 	applySync := func(resp *syncResp, req *syncReq) {
 		offline.cancel()
 		if checkRole && *outbound != (resp.Type == "out") {
@@ -418,17 +444,19 @@ func main() {
 		if svc.worker != nil && svc.worker.link != nil {
 			hash = forwardingHash(resp)
 		}
-		if svc.verifying() && in.previous != nil && in.previous.auth != hash {
-			if writeLocal(in.previous.ch, "changed") == nil {
-				writeLocal(in.previous.ch, resp)
+		if svc.verifying() && in.previous != nil {
+			if changed := in.previous.changedConfig(resp, hash); changed != nil {
+				if writeLocal(in.previous.ch, "changed") == nil {
+					writeLocal(in.previous.ch, changed)
+				}
+				os.Exit(1)
 			}
-			os.Exit(1)
 		}
 		if svc.last != nil && hash != svc.auth {
 			svc.updateDrain(resp)
 		}
 		svc.auth, svc.last = hash, resp
-		setGlobal(resp.Global, resp.GlobalTTL)
+		setGlobalIfCurrent(resp.Global, resp.GlobalTTL, &requestedHints)
 		ctl.applyForwarding(resp, req, *revPort)
 		if in.previous != nil {
 			return
@@ -439,11 +467,17 @@ func main() {
 			log.Printf("保存节点恢复配置失败: %v", err)
 		}
 	}
+	journal := newTrafficStore(*idFile, *token, uid)
+	if in.previous == nil {
+		if err := journal.restore(); err != nil {
+			log.Print("无法恢复未确认流量，请核对节点身份、文件权限和保留时间")
+		}
+	}
 	var retry retryBackoff
 	for {
 		req := syncReq{TLSSPKI: pin, UID: uid, Name: *name, Version: version, Advertise: *advertise,
 			Conns: tcpConns.Load() + udpConns.Load() + svc.draining(), ConnsUDP: udpConns.Load(), Rules: in.statuses(),
-			Status: probe.collect(), Terminal: *enableTerm, TunnelPort: localTunnelPort, Weight: *weight, RevPort: in.reversePort(), IPv6: *advertise6}
+			Status: probe.collect(), Terminal: *enableTerm && trustedIdentitySource(address.base), TunnelPort: localTunnelPort, Weight: *weight, RevPort: in.reversePort(), IPv6: *advertise6}
 		req.PanelURL, req.PanelMoveStatus = address.origin, address.status
 		req.PanelBackup = address.backup.report()
 		req.Status.PanelSyncMS = lastSyncMS
@@ -461,10 +495,15 @@ func main() {
 		if req.IPv6 == "" && !skipPublicIP {
 			req.IPv6 = detectIPv6()
 		}
-		if !skipPublicIP {
+		if !skipPublicIP && *advertise == "" {
 			req.IPv4 = detectIPv4()
 		}
-		attachTraffic(&req, svc.boot)
+		if in.previous == nil {
+			attachTraffic(&req, svc.boot)
+			if err := journal.checkpoint(&req); err != nil {
+				log.Print("未能持久化当前流量批次，将继续在内存中重试")
+			}
+		}
 		// 先向面板请求最新授权。只有暂时失联才能恢复，不能让旧规则抢在撤权响应前监听。
 		attempt := *client
 		if address.backup.enabled() {
@@ -478,6 +517,7 @@ func main() {
 		}
 		started := time.Now()
 		wasFirst := first
+		requestedHints = hintRevision()
 		resp, err := address.sync(&attempt, *token, &req, first)
 		lastSyncMS = 0
 		if err != nil && in.previous != nil {
@@ -490,6 +530,7 @@ func main() {
 		if err == nil {
 			// 只有正常同步成功才能确认本批。切换候选的试同步从不携带流量。
 			ackTraffic(req.TrafficID)
+			journal.ack(req.TrafficID)
 			lastSyncMS = float64(max(1, time.Since(started).Microseconds())) / 1000
 		}
 		if first {
@@ -644,12 +685,13 @@ func (c *control) applyForwarding(resp *syncResp, req *syncReq, revPort int) {
 	switch resp.Type {
 	case "in":
 		out.stop()
-		c.in.apply(resp.Rules)
+		c.in.apply(slices.Clone(resp.Rules))
 		c.setReverseListener(revPort)
 	case "out":
 		c.setReverseListener(0)
 		c.in.applyListeners(nil)
-		if err := out.apply(resp); err != nil {
+		outConfig := *resp
+		if err := out.apply(&outConfig); err != nil {
 			log.Printf("出口配置未完全就绪，节点将独立重试监听: %v", err)
 		}
 		var fresh syncReq

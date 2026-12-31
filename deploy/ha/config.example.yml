@@ -4,6 +4,8 @@ database-path: "postgres://host=db1.example.com,db2.example.com,db3.example.com 
 max-open-connection: 32
 max-idle-connection: 6
 listen: ":8443"
+# 与 haproxy.cfg 的 send-proxy-v2 配套，改成实际负载均衡器的源地址。
+proxy-protocol-from: "192.0.2.10/32"
 # 每台后端的证书都要覆盖以下域名。节点通信地址在站点设置中显式填写外部 HTTPS 地址。
 domain:
   - admin.example.com

@@ -41,13 +41,22 @@ type tunnelHello struct {
 	Dst    string `json:"dst,omitempty"`
 	TS     int64  `json:"ts"`
 	Sig    string `json:"sig"`
+	Nonce  string `json:"nonce,omitempty"`
 }
 
 const helloMaxSkew = 120 // 秒，入口和出口的时钟差不能超过这个值
 
 func (h *tunnelHello) sign(key string) string {
 	m := hmac.New(sha256.New, []byte(key))
-	fmt.Fprintf(m, "%d|%s|%s|%d|%s|%s|%d", h.Rule, h.Target, h.Net, h.PP, h.Src, h.Dst, h.TS)
+	if h.Nonce != "" {
+		copy := *h
+		copy.Sig = ""
+		body, _ := json.Marshal(copy)
+		m.Write([]byte("hello2\x00"))
+		m.Write(body)
+	} else {
+		fmt.Fprintf(m, "%d|%s|%s|%d|%s|%s|%d", h.Rule, h.Target, h.Net, h.PP, h.Src, h.Dst, h.TS)
+	}
 	return hex.EncodeToString(m.Sum(nil))
 }
 
@@ -282,21 +291,41 @@ func dialGroup(out *outCfg, h tunnelHello, backup bool) (net.Conn, error) {
 
 // 先应用协议约束和全局回切份额，再准备候选线路。
 func dialPaths(first *outCfg, h tunnelHello, datagram bool) (net.Conn, bool, error) {
+	return dialPathsContext(context.Background(), first, h, datagram)
+}
+func dialPathsContext(ctx context.Context, first *outCfg, h tunnelHello, datagram bool) (net.Conn, bool, error) {
 	plan := make(pathPlan, 0, 2)
 	for out := range dialGroups(first, datagram) {
 		plan = append(plan, planGroup(out, out != first, datagram))
 	}
-	return plan.connect(h)
+	return plan.connectContext(ctx, h)
 }
 
 func (p pathPlan) connect(h tunnelHello) (net.Conn, bool, error) {
+	return p.connectContext(context.Background(), h)
+}
+func (p pathPlan) connectContext(ctx context.Context, h tunnelHello) (net.Conn, bool, error) {
 	for {
-		a, c := p.firstTransport()
+		a, c := p.firstTransport(ctx)
 		if a == nil {
 			return nil, false, errNoEgress
 		}
+		var stop func() bool
+		if ctx.Done() != nil {
+			stop = context.AfterFunc(ctx, func() { abortConn(c) })
+		}
 		if a.group.native {
 			conn, err := requestDatagram(c, h)
+			if stop != nil {
+				stop()
+			}
+			if ctx.Err() != nil {
+				if conn != nil {
+					conn.Close()
+				}
+				a.discard()
+				return nil, false, ctx.Err()
+			}
 			if err == nil {
 				return a.established(conn, h.Rule, a.group.backup), false, nil
 			}
@@ -307,7 +336,10 @@ func (p pathPlan) connect(h tunnelHello) (net.Conn, bool, error) {
 			a.failed(err)
 			continue
 		}
-		conn, err := a.requestStream(c, h)
+		conn, err := a.requestStreamContext(ctx, c, h)
+		if stop != nil {
+			stop()
+		}
 		if !errors.Is(err, errNoEgress) {
 			return conn, true, err
 		}
@@ -315,11 +347,18 @@ func (p pathPlan) connect(h tunnelHello) (net.Conn, bool, error) {
 }
 
 func (a *transportCandidate) requestStream(c net.Conn, h tunnelHello) (net.Conn, error) {
+	return a.requestStreamContext(context.Background(), c, h)
+}
+func (a *transportCandidate) requestStreamContext(ctx context.Context, c net.Conn, h tunnelHello) (net.Conn, error) {
 	if s := a.reverse; s != nil && !revKeys.Load().accepts(a.group.out.GroupID, s.pin, s.key) {
 		c.Close()
 		return nil, errNoEgress
 	}
 	h.TS = time.Now().Unix()
+	h.Nonce = ""
+	if a.group.out.signPlaintext() {
+		h.Nonce = freshNonce()
+	}
 	h.Sig = h.sign(a.group.out.Key)
 	hello, _ := json.Marshal(h)
 	c.SetDeadline(time.Now().Add(dialTimeout + 5*time.Second))
@@ -331,15 +370,18 @@ func (a *transportCandidate) requestStream(c net.Conn, h tunnelHello) (net.Conn,
 			case reply == "OK":
 				c.SetDeadline(time.Time{})
 				if a.reverse != nil {
+					a.reverse.succeeded()
 					reverseActive.Add(1)
 					return &tunnelConn{Conn: c, counter: &reverseActive}, nil
 				}
 				return a.established(c, h.Rule, a.group.backup), nil
-			case reply == "ERR" || strings.HasPrefix(reply, "ERR ") || strings.HasPrefix(reply, "DENY 目标"):
+			case reply == "ERR" || strings.HasPrefix(reply, "ERR ") || strings.HasPrefix(reply, "DENY 目标不在规则内"):
 				// 目标不可达或规则尚未同步均不应影响该节点上的其他规则。
 				c.Close()
 				if a.reverse == nil {
 					a.finish(nil, true)
+				} else {
+					a.reverse.succeeded()
 				}
 				return nil, fmt.Errorf("目标 %s 不可用: %s", h.Target, strings.TrimPrefix(reply, "ERR "))
 			default:
@@ -348,6 +390,12 @@ func (a *transportCandidate) requestStream(c net.Conn, h tunnelHello) (net.Conn,
 		}
 	}
 	c.Close()
+	if ctx.Err() != nil {
+		if a.reverse == nil {
+			a.discard()
+		}
+		return nil, ctx.Err()
+	}
 	a.failed(err)
 	return nil, errNoEgress
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
@@ -42,8 +43,22 @@ type reverseTrust struct {
 
 type reverseSession struct {
 	*muxLink
-	pin, key string
+	pin, key       string
+	failedRequests atomic.Int32
+	deferUntil     atomic.Int64
 }
+
+// 业务握手失败不应被底层保活掩盖。保留已有合法流，空闲坏会话让出口重连。
+func (s *reverseSession) deferChoice() {
+	s.deferUntil.Store(int64(time.Since(muxLiveClock) + checkPeriod))
+}
+func (s *reverseSession) recordFailure() {
+	s.deferChoice()
+	if s.failedRequests.Add(1) >= 3 && s.NumStreams() == 0 {
+		s.Close()
+	}
+}
+func (s *reverseSession) succeeded() { s.failedRequests.Store(0); s.deferUntil.Store(0) }
 
 var (
 	revKeys atomic.Pointer[reverseTrust]
@@ -107,9 +122,13 @@ func (in *ingress) listenReverse() {
 	in.rev = ln
 	log.Printf("反向隧道开始监听端口 %d", in.revPort)
 	go func() {
+		var delay time.Duration
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				if retryListen(err, &delay) {
+					continue
+				}
 				in.mu.Lock()
 				if in.rev == ln {
 					ln.Close()
@@ -119,7 +138,13 @@ func (in *ingress) listenReverse() {
 				in.mu.Unlock()
 				return
 			}
-			go acceptReverse(c.(*tls.Conn))
+			delay = 0
+			ip := peerAddr(c)
+			if !tunnelHandshakes.acquire(ip) {
+				c.Close()
+				continue
+			}
+			go acceptReversePending(c.(*tls.Conn), func() { tunnelHandshakes.release(ip) })
 		}
 	}()
 }
@@ -133,7 +158,13 @@ func (in *ingress) reversePort() int {
 	return portOr(ports.publicRev, in.revPort)
 }
 
-func acceptReverse(c *tls.Conn) {
+func acceptReverse(c *tls.Conn) { acceptReversePending(c, nil) }
+func acceptReversePending(c *tls.Conn, release func()) {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	if err := c.Handshake(); err != nil {
 		c.Close()
@@ -170,6 +201,10 @@ func acceptReverse(c *tls.Conn) {
 	if err != nil {
 		c.Close()
 		return
+	}
+	if release != nil {
+		release()
+		release = nil
 	}
 	session := &reverseSession{muxLink: sess, pin: pin, key: key}
 	revMu.Lock()
@@ -223,6 +258,9 @@ func (g *transportGroup) takeReverse() *reverseSession {
 	stale := true
 	for i, s := range g.reverse {
 		if s.IsClosed() || !revKeys.Load().accepts(g.out.GroupID, s.pin, s.key) {
+			continue
+		}
+		if s.deferUntil.Load() > int64(now.Sub(muxLiveClock)) && (len(g.reverse) > 1 || g.out.Fallback != nil) {
 			continue
 		}
 		old, cost := s.wire.live.stale(now), s.cost(now)
@@ -307,11 +345,24 @@ func (e *egress) keepReverse(dst reverseTarget, stop chan struct{}) {
 
 func (e *egress) runReverse(dst reverseTarget, stop chan struct{}) error {
 	addr, gid := dst.addr, dst.gid
-	c, err := dialTransportBefore(&outCfg{Proto: "tls"}, routeKey{addr: addr, pins: dst.pin}, time.Time{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	dialCtx, stopDial := context.WithTimeout(ctx, dialTimeout)
+	c, err := dialTransportContext(dialCtx, &outCfg{Proto: "tls"}, routeKey{addr: addr, pins: dst.pin})
+	stopDial()
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	stopIO := context.AfterFunc(ctx, func() { c.Close() })
+	defer stopIO()
 	ts := time.Now().Unix()
 	c.SetDeadline(time.Now().Add(dialTimeout))
 	if _, err := fmt.Fprintf(c, "REV %d %d %s\n", gid, ts, revSig(dst.key, gid, ts)); err != nil {
@@ -331,13 +382,7 @@ func (e *egress) runReverse(dst reverseTarget, stop chan struct{}) error {
 	}
 	defer sess.Close()
 	log.Printf("已通过反向隧道连到入口 %s", addr)
-	go func() {
-		select {
-		case <-stop:
-			sess.Close()
-		case <-sess.CloseChan():
-		}
-	}()
+
 	for {
 		st, err := sess.AcceptStream()
 		if err != nil {

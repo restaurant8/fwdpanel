@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useNavigate, useLocation, useParams, useSearchParams } from 'react-router-dom'
-import { App as AntApp, Button, Card, Form, Input, Space, Typography } from 'antd'
+import { App as AntApp, Button, Card, Checkbox, Form, Input, Space, Typography } from 'antd'
 import { LockOutlined, UserOutlined } from '@ant-design/icons'
 import { api, setToken, Site } from '../api'
 import { errMsg } from '../util'
@@ -28,11 +28,11 @@ export default function Login({ site, onLogin }: { site: Site; onLogin: () => Pr
   }, [form, message])
   useEffect(() => { if (required) void refresh() }, [required, refresh])
 
-  const submit = async (v: { username: string; password: string; captcha?: string; invite?: string }) => {
+  const submit = async (v: { username: string; password: string; remember?: boolean; captcha?: string; invite?: string }) => {
     setBusy(true)
     try {
       const r = await api<{ token: string }>('POST', `/auth/${mode}`, mode === 'register' ? { username: v.username, password: v.password, invite: v.invite?.trim() ?? invite, captcha_id: code?.id, captcha: v.captcha } : { username: v.username, password: v.password })
-      setToken(r.token)
+      setToken(r.token, v.remember)
       await onLogin()
       nav('/')
     } catch (e) {
@@ -78,6 +78,9 @@ export default function Login({ site, onLogin }: { site: Site; onLogin: () => Pr
               </button>
             </div>
           )}
+          <Form.Item name="remember" valuePropName="checked">
+            <Checkbox>在此设备记住登录（仅限私人设备）</Checkbox>
+          </Form.Item>
           <Space size={14}>
             <Button disabled={required && !code} type="primary" htmlType="submit" loading={busy}>
               {registration ? '注册' : '登录'}

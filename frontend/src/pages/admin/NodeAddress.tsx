@@ -57,7 +57,7 @@ function backupStatus(d: Device, policy: Data['policy']) {
 }
 
 const endpoint = '/admin/node_address'
-export default function NodeAddress() {
+export default function NodeAddress({ active: enabled }: { active: boolean }) {
   const { message, modal } = App.useApp()
   const { reload } = useAuth()
   const compact = !Grid.useBreakpoint().md
@@ -94,9 +94,9 @@ export default function NodeAddress() {
       } catch (e) { if (!stopped) setError(errMsg(e)) }
       finally { if (!stopped) timer = setTimeout(load, 6000) }
     }
-    if (!saving) void load()
+    if (enabled && !saving) void load()
     return () => { stopped = true; clearTimeout(timer) }
-  }, [refresh, dirty, saving])
+  }, [refresh, dirty, saving, enabled])
 
   const fallback = state?.default_url || window.location.origin
   const active = state?.policy.url || fallback

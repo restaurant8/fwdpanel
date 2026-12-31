@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // 在线充值。支持的支付通道类型：
@@ -63,7 +65,31 @@ func (c *payConfig) channel(name string) *payChannel {
 	return nil
 }
 
-var payHTTP = &http.Client{Timeout: 20 * time.Second}
+var payHTTP = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func paymentURL(s string) bool {
+	u, e := url.Parse(s)
+	return e == nil && len(s) <= 8192 && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") && !strings.ContainsAny(s, "\\\r\n\t ")
+}
+func paymentCurrency(ch *payChannel) string {
+	u, err := url.Parse(ch.URL)
+	if err != nil {
+		return ""
+	}
+	switch ch.Type {
+	case "tokenpay", "cryptomus":
+		if cur := u.Query().Get("currency"); cur != "" {
+			return cur
+		}
+		if ch.Type == "tokenpay" {
+			return "USDT_TRC20"
+		}
+	}
+	return "CNY"
+}
+func validSignature(want, got string) bool {
+	return subtle.ConstantTimeCompare([]byte(want), []byte(strings.ToLower(got))) == 1
+}
 
 func md5hex(s string) string {
 	h := md5.Sum([]byte(s))
@@ -126,16 +152,22 @@ type payResult struct {
 
 func postJSON(endpoint string, body any, headers map[string]string, into any) error {
 	raw, _ := json.Marshal(body)
-	req, _ := http.NewRequest("POST", endpoint, bytes.NewReader(raw))
+	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return errors.New("网关地址无效")
+	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	res, err := payHTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("连接支付网关失败: %w", err)
+		return errors.New("连接支付网关失败")
 	}
 	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return errors.New("支付网关请求失败")
+	}
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if json.Unmarshal(data, into) != nil {
 		return fmt.Errorf("支付网关返回了无法识别的内容 (HTTP %d)", res.StatusCode)
@@ -146,7 +178,7 @@ func postJSON(endpoint string, body any, headers map[string]string, into any) er
 // createPayment 向网关下单。notify 是网关回调面板的地址，back 是用户付完跳回的地址。
 func createPayment(ch *payChannel, o *Order, notify, back, clientIP string) (*payResult, error) {
 	u, err := url.Parse(ch.URL)
-	if err != nil || u.Host == "" {
+	if err != nil || !paymentURL(ch.URL) {
 		return nil, errors.New("支付通道的 URL 配置有误，需要是完整的接口地址")
 	}
 	q := u.Query()
@@ -179,9 +211,12 @@ func createPayment(ch *payChannel, o *Order, notify, back, clientIP string) (*pa
 		}
 		res, err := payHTTP.PostForm(endpoint.String(), form)
 		if err != nil {
-			return nil, fmt.Errorf("连接支付网关失败: %w", err)
+			return nil, errors.New("连接支付网关失败")
 		}
 		defer res.Body.Close()
+		if res.StatusCode/100 != 2 {
+			return nil, errors.New("支付网关请求失败")
+		}
 		var r struct {
 			Code      json.Number `json:"code"`
 			Msg       string      `json:"msg"`
@@ -287,15 +322,21 @@ var cryptomusBase = func() string {
 func cryptomusCall(ch *payChannel, path string, body any, into any) error {
 	raw, _ := json.Marshal(body)
 	sign := md5hex(base64.StdEncoding.EncodeToString(raw) + ch.Secret)
-	req, _ := http.NewRequest("POST", cryptomusBase+path, bytes.NewReader(raw))
+	req, err := http.NewRequest("POST", cryptomusBase+path, bytes.NewReader(raw))
+	if err != nil {
+		return errors.New("网关地址无效")
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("merchant", ch.PID)
 	req.Header.Set("sign", sign)
 	res, err := payHTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("连接支付网关失败: %w", err)
+		return errors.New("连接支付网关失败")
 	}
 	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return errors.New("支付网关请求失败")
+	}
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if json.Unmarshal(data, into) != nil {
 		return fmt.Errorf("支付网关返回了无法识别的内容 (HTTP %d)", res.StatusCode)
@@ -306,29 +347,44 @@ func cryptomusCall(ch *payChannel, path string, body any, into any) error {
 // verifyNotify 校验网关回调。返回 (已支付, 网关的交易号, 应答给网关的文本)。
 // 验签不通过或金额不符时返回错误；验签通过但还没支付成功时 paid 为 false。
 func verifyNotify(ch *payChannel, o *Order, c *gin.Context) (paid bool, tradeNo, ack string, err error) {
+	cur := o.Currency
+	if cur == "" {
+		cur = paymentCurrency(ch)
+	}
+	if ch.Secret == "" || o.No == "" || o.PayAmount <= 0 {
+		return false, "", "", errors.New("通道或订单不可用")
+	}
 	sameMoney := func(s string) bool {
 		v, e := strconv.ParseFloat(s, 64)
-		return e == nil && math.Abs(v-o.PayAmount) < 0.005
+		return e == nil && v > 0 && validMoney(v) && cents(v) == cents(o.PayAmount) && v == float64(cents(v))/100
 	}
 	switch ch.Type {
 	case "epay":
-		c.Request.ParseForm()
+		if c.Request.ParseForm() != nil {
+			return false, "", "", errors.New("无效表单")
+		}
 		p := map[string]string{}
 		for k, v := range c.Request.Form {
+			if len(v) != 1 {
+				return false, "", "", errors.New("重复参数")
+			}
 			if len(v) > 0 {
 				p[k] = v[0]
 			}
 		}
-		if !strings.EqualFold(md5hex(signString(p, "sign", "sign_type")+ch.Secret), p["sign"]) {
+		if !validSignature(md5hex(signString(p, "sign", "sign_type")+ch.Secret), p["sign"]) {
 			return false, "", "", errors.New("签名不符")
 		}
-		if p["out_trade_no"] != o.No || !sameMoney(p["money"]) {
+		if p["pid"] != ch.PID || p["out_trade_no"] != o.No || !sameMoney(p["money"]) {
 			return false, "", "", errors.New("订单号或金额不符")
 		}
 		return p["trade_status"] == "TRADE_SUCCESS", p["trade_no"], "success", nil
 
 	case "epusdt", "tokenpay":
-		body, _ := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+		body, readErr := io.ReadAll(io.LimitReader(c.Request.Body, (64<<10)+1))
+		if readErr != nil || len(body) > 64<<10 || !json.Valid(body) {
+			return false, "", "", errors.New("回调请求无效")
+		}
 		p, e := jsonParams(body)
 		if e != nil {
 			return false, "", "", errors.New("回调内容不是 JSON")
@@ -337,13 +393,16 @@ func verifyNotify(ch *payChannel, o *Order, c *gin.Context) (paid bool, tradeNo,
 		if ch.Type == "tokenpay" {
 			sigKey, idKey, amtKey = "Signature", "OutOrderId", "ActualAmount"
 		}
-		if !strings.EqualFold(md5hex(signString(p, sigKey)+ch.Secret), p[sigKey]) {
+		if !validSignature(md5hex(signString(p, sigKey)+ch.Secret), p[sigKey]) {
 			return false, "", "", errors.New("签名不符")
 		}
 		if p[idKey] != o.No || !sameMoney(p[amtKey]) {
 			return false, "", "", errors.New("订单号或金额不符")
 		}
 		if ch.Type == "tokenpay" {
+			if !strings.EqualFold(p["Currency"], cur) || p["OrderUserKey"] != "" && p["OrderUserKey"] != strconv.FormatUint(uint64(o.UserID), 10) {
+				return false, "", "", errors.New("币种或用户不符")
+			}
 			return p["Status"] == "1", p["Id"], "ok", nil
 		}
 		return p["status"] == "2", p["trade_id"], "ok", nil
@@ -353,9 +412,13 @@ func verifyNotify(ch *payChannel, o *Order, c *gin.Context) (paid bool, tradeNo,
 		var r struct {
 			State  int `json:"state"`
 			Result struct {
-				UUID          string `json:"uuid"`
-				OrderID       string `json:"order_id"`
-				PaymentStatus string `json:"payment_status"`
+				UUID          string      `json:"uuid"`
+				Amount        json.Number `json:"amount"`
+				Currency      string      `json:"currency"`
+				PayerAmount   json.Number `json:"payer_amount"`
+				PayerCurrency string      `json:"payer_currency"`
+				OrderID       string      `json:"order_id"`
+				PaymentStatus string      `json:"payment_status"`
 			} `json:"result"`
 		}
 		if e := cryptomusCall(ch, "/v1/payment/info", map[string]any{"order_id": o.No}, &r); e != nil {
@@ -364,6 +427,15 @@ func verifyNotify(ch *payChannel, o *Order, c *gin.Context) (paid bool, tradeNo,
 		if r.State != 0 || r.Result.OrderID != o.No {
 			return false, "", "", errors.New("网关上查不到这张订单")
 		}
+		if !sameMoney(r.Result.Amount.String()) || !strings.EqualFold(cur, r.Result.Currency) {
+			return false, "", "", errors.New("金额或币种不符")
+		}
+		if r.Result.PayerAmount != "" && strings.EqualFold(r.Result.PayerCurrency, cur) {
+			actual, e := r.Result.PayerAmount.Float64()
+			if e != nil || actual < o.PayAmount {
+				return false, "", "", errors.New("实付不足")
+			}
+		}
 		st := r.Result.PaymentStatus
 		return st == "paid" || st == "paid_over", r.Result.UUID, "ok", nil
 	}
@@ -371,15 +443,22 @@ func verifyNotify(ch *payChannel, o *Order, c *gin.Context) (paid bool, tradeNo,
 }
 
 // requestBase 返回用户访问面板用的地址（协议 + 域名），用来拼回调地址。
-func requestBase(c *gin.Context, ch *payChannel) string {
-	if h := strings.TrimRight(strings.TrimSpace(ch.CallbackHost), "/"); h != "" {
-		return h
+func requestBase(_ *gin.Context, ch *payChannel) string {
+	if h := strings.TrimSpace(ch.CallbackHost); h != "" {
+		return cleanPanelOrigin(h, true)
 	}
-	scheme := "http"
-	if c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https" {
-		scheme = "https"
+	if panelWeb != nil {
+		if hosts := panelWeb.domains(); len(hosts) > 0 {
+			if panelWeb.access == "auto" {
+				return "https://" + hosts[0]
+			}
+			if u, e := url.Parse(defaultNodeBaseURL); e == nil && u.Port() != "" {
+				return "https://" + hosts[0] + ":" + u.Port()
+			}
+			return "https://" + hosts[0]
+		}
 	}
-	return scheme + "://" + c.Request.Host
+	return cleanPanelOrigin(defaultNodeBaseURL, true)
 }
 
 func handleRecharge(c *gin.Context) {
@@ -397,55 +476,124 @@ func handleRecharge(c *gin.Context) {
 		fail(c, 400, "请选择支付通道")
 		return
 	}
-	req.Amount = math.Round(req.Amount*100) / 100
-	if req.Amount < cfg.MinRecharge || req.Amount > 1e7 {
+	if !validMoney(req.Amount) || req.Amount <= 0 || ch.Secret == "" || ch.Fee > 1000 || req.Amount < cfg.MinRecharge || req.Amount > 1e7 {
 		fail(c, 400, fmt.Sprintf("最小充值金额为 %.2f 元", cfg.MinRecharge))
 		return
 	}
+	base := requestBase(c, ch)
+	if base == "" {
+		fail(c, 400, "请管理员设置支付回调域名")
+		return
+	}
 	u := me(c)
-	o := Order{No: time.Now().Format("20060102150405") + randHex(4), UserID: u.ID, Type: "充值", Status: "待支付",
+	o := Order{Currency: paymentCurrency(ch), No: time.Now().Format("20060102150405") + randHex(8), UserID: u.ID, Type: "充值", Status: "待支付",
 		Amount: req.Amount, PayAmount: math.Round(req.Amount*(100+max(ch.Fee, 0))) / 100, Channel: ch.Name,
 		Info: "通过 " + ch.Name + " 充值"}
-	if dbFail(c, db.Create(&o).Error) {
+	_, err := orderTransaction(c, u.ID, false, func(tx *gorm.DB, _ *User, no string) error {
+		if no != "" {
+			o.No = no
+		}
+		return tx.Create(&o).Error
+	})
+	if shopFailed(c, err) {
 		return
 	}
-	base := requestBase(c, ch)
+
 	res, err := createPayment(ch, &o, base+"/api/v1/guest/pay/notify/"+o.No, base+"/#/orders", c.ClientIP())
-	if err != nil {
-		db.Model(&o).Update("status", "下单失败")
-		fail(c, 502, err.Error())
+	if err != nil || res == nil || res.URL != "" && !paymentURL(res.URL) || res.URL == "" && res.QRCode == "" {
+		// 网关超时可能已创建订单。保留待支付，只有经验证的成功通知才会入账。
+		fail(c, 502, "支付网关未返回有效收银台，请先核对订单")
 		return
 	}
-	c.JSON(200, gin.H{"order": o, "pay": res})
+	c.JSON(200, gin.H{"order": visibleOrder(o), "pay": res})
 }
 
 // handlePayNotify 是支付网关回调的地址，不需要登录，安全性靠验签保证。
+var gatewayChecks = make(chan struct{}, 16)
+
 func handlePayNotify(c *gin.Context) {
-	shopMu.Lock()
-	defer shopMu.Unlock()
 	var o Order
-	if db.First(&o, "no = ? AND type = ?", c.Param("no"), "充值").Error != nil {
-		c.String(404, "order not found")
+	if err := db.First(&o, "no = ? AND type = ?", c.Param("no"), "充值").Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.Status(404)
+		} else {
+			c.Status(503)
+		}
 		return
 	}
 	cfg := loadPay()
 	ch := cfg.channel(o.Channel)
-	if ch == nil {
-		c.String(400, "channel not found")
+	if ch == nil || !ch.Enabled || ch.Secret == "" {
+		c.Status(400)
 		return
+	}
+	if o.Status == "已完成" {
+		if ch.Type == "epay" {
+			c.String(200, "success")
+		} else {
+			c.String(200, "ok")
+		}
+		return
+	}
+	if o.Status != "待支付" {
+		c.Status(409)
+		return
+	}
+	if ch.Type == "cryptomus" {
+		select {
+		case gatewayChecks <- struct{}{}:
+			defer func() { <-gatewayChecks }()
+		default:
+			c.Status(429)
+			return
+		}
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	if w, ok := c.Writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+		ctl := http.NewResponseController(w.Unwrap())
+		_ = ctl.SetReadDeadline(time.Now().Add(10 * time.Second))
+		defer ctl.SetReadDeadline(time.Time{})
 	}
 	paid, tradeNo, ack, err := verifyNotify(ch, &o, c)
-	if err != nil {
-		c.String(400, "fail: "+err.Error())
+	if err != nil || paid && (tradeNo == "" || len(tradeNo) > 128) {
+		c.String(400, "fail")
 		return
 	}
-	if paid && o.Status == "待支付" {
-		// 只有「待支付」的订单会入账，所以网关重复回调不会重复加余额
-		now := time.Now()
-		o.Status, o.PaidAt, o.TradeNo = "已完成", &now, tradeNo
-		db.Save(&o)
-		db.Model(&User{}).Where("id = ?", o.UserID).Update("balance", gormExprAdd("balance", o.Amount))
-		afterRecharge(&o)
+	if paid {
+		var notify func()
+		_, err = userTransaction(o.UserID, func(tx *gorm.DB, u *User) error {
+			if !validMoney(o.Amount) || o.Amount <= 0 {
+				return errors.New("订单金额异常")
+			}
+			// 先锁余额，再以待支付和原始金额为条件推进状态。任一步出错回滚回执。
+			q := tx.Model(&Order{}).Where("id = ? AND user_id = ? AND status = ? AND amount = ? AND pay_amount = ? AND channel = ?", o.ID, u.ID, "待支付", o.Amount, o.PayAmount, o.Channel).Updates(map[string]any{"status": "已完成", "paid_at": time.Now(), "trade_no": tradeNo})
+			if q.Error != nil {
+				return q.Error
+			}
+			if q.RowsAffected == 0 {
+				var latest Order
+				if e := tx.First(&latest, o.ID).Error; e != nil {
+					return e
+				}
+				if latest.Status == "已完成" {
+					return nil
+				}
+				return errors.New("订单已变化")
+			}
+			if err := walletChange(tx, u, o.Amount); err != nil {
+				return err
+			}
+			var e error
+			notify, e = inviteRebate(tx, u, &o)
+			return e
+		})
+		if err != nil {
+			c.String(503, "retry")
+			return
+		}
+		if notify != nil {
+			notify()
+		}
 	}
 	c.String(200, ack)
 }

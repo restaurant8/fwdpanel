@@ -158,7 +158,7 @@ export default function GroupAdvanced(props: { g: AdminGroup; groups: AdminGroup
     if (g.type === 'out' && !validSchedule(body.schedule)) return message.error(scheduleError)
     setSaving(true)
     try {
-      await api('PUT', `/admin/groups/${g.id}/config`, body)
+      await api('PUT', `/admin/groups/${g.id}/config?v=${g.group_version || ''}`, body)
       message.success('保存成功')
       props.onSaved()
     } catch (e) {

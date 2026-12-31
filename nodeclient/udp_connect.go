@@ -88,6 +88,7 @@ func (a *transportCandidate) open(ctx context.Context) (net.Conn, error) {
 
 func (a *transportCandidate) failed(err error) {
 	if a.reverse != nil {
+		a.reverse.recordFailure()
 		log.Printf("反向隧道握手失败: %v", err)
 		return
 	}
@@ -137,22 +138,31 @@ func (p pathPlan) hasMore() bool {
 	return false
 }
 
-func (p pathPlan) firstTransport() (*transportCandidate, net.Conn) {
+func (p pathPlan) firstTransport(ctx context.Context) (*transportCandidate, net.Conn) {
 	for {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
 		first := p.reserve()
 		if first == nil {
 			return nil, nil
 		}
 		// 单出口、空闲复用流不需要计时器和额外协程。
 		if !p.hasMore() || first.ready() {
-			c, err := first.open(context.Background())
+			c, err := first.open(ctx)
 			if err == nil {
 				return first, c
+			}
+			if ctx.Err() != nil {
+				if first.reverse == nil {
+					first.discard()
+				}
+				return nil, nil
 			}
 			first.failed(err)
 			continue
 		}
-		if a, c := p.race(first); a != nil {
+		if a, c := p.race(ctx, first); a != nil {
 			return a, c
 		}
 	}
@@ -168,8 +178,8 @@ type transportAttempt struct {
 // 每个请求至多同时准备三条传输，失败立刻让出位置，只有胜者发送目标请求。
 const maxPreparing = 3
 
-func (p pathPlan) race(first *transportCandidate) (*transportCandidate, net.Conn) {
-	ctx, cancel := context.WithCancel(context.Background())
+func (p pathPlan) race(parent context.Context, first *transportCandidate) (*transportCandidate, net.Conn) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	results := make(chan transportAttempt, maxPreparing)
 	active := make([]*transportCandidate, 0, maxPreparing)
@@ -201,12 +211,22 @@ func (p pathPlan) race(first *transportCandidate) (*transportCandidate, net.Conn
 	}
 	for len(active) > 0 {
 		select {
+		case <-ctx.Done():
+			go discardTransports(results, len(active))
+			return nil, nil
 		case <-timer.C:
 			next()
 		case d := <-results:
 			i := slices.Index(active, d.a)
 			active = slices.Delete(active, i, i+1)
 			if d.err != nil {
+				if ctx.Err() != nil {
+					if d.a.reverse == nil {
+						d.a.discard()
+					}
+					go discardTransports(results, len(active))
+					return nil, nil
+				}
 				d.a.failed(d.err)
 				// 尚有传输正在准备时，立即补上刚失败的候选，无需等待其余连接超时。
 				if len(active) > 0 {
@@ -220,7 +240,9 @@ func (p pathPlan) race(first *transportCandidate) (*transportCandidate, net.Conn
 				healthMu.Lock()
 				now := time.Now()
 				for _, a := range active[:i] {
-					if a.reverse == nil && a.generation == a.r.state.generation {
+					if a.reverse != nil {
+						a.reverse.deferChoice()
+					} else if a.generation == a.r.state.generation {
 						a.r.state.slowUntil = now.Add(checkPeriod)
 					}
 				}

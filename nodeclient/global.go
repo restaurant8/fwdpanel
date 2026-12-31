@@ -44,12 +44,21 @@ func (h globalHints) get(id routeKey) globalHint {
 }
 
 var panelHints struct {
+	revision uint64
 	byTarget globalHints
 	expires  time.Time
 }
 
 // HTTP 和控制连接都下发完整快照。仅使用本机单调时钟计时，空快照立即撤销。
-func setGlobal(rows []globalHint, ttl int) {
+func setGlobal(rows []globalHint, ttl int) { setGlobalIfCurrent(rows, ttl, nil) }
+func hintRevision() uint64 {
+	healthMu.Lock()
+	defer healthMu.Unlock()
+	return panelHints.revision
+}
+
+// 不为各代面板引入时钟同步依赖。请求发出后若控制流已经刷新或撤销提示，丢弃迟到副本。
+func setGlobalIfCurrent(rows []globalHint, ttl int, seen *uint64) {
 	var hints globalHints
 	var expires time.Time
 	if ttl > 0 && len(rows) != 0 {
@@ -64,6 +73,14 @@ func setGlobal(rows []globalHint, ttl int) {
 		}
 	}
 	healthMu.Lock()
+	if seen != nil && *seen != panelHints.revision {
+		healthMu.Unlock()
+		return
+	}
+	panelHints.revision++
+	if seen != nil {
+		*seen = panelHints.revision
+	}
 	panelHints.byTarget, panelHints.expires = hints, expires
 	if hints != nil {
 		now := time.Now()
@@ -78,6 +95,7 @@ func setGlobal(rows []globalHint, ttl int) {
 
 func expireGlobal() {
 	healthMu.Lock()
+	panelHints.revision++
 	panelHints.expires = time.Time{}
 	healthMu.Unlock()
 }

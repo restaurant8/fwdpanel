@@ -111,6 +111,91 @@ fwd_install_deps() {
 }
 # END FWD_INSTALL_DEPS
 
+# BEGIN FWD_MENU
+# 两个安装脚本都可单独运行。安装成功后共享一个服务选择器。
+fwd_trusted_path() {
+  local meta mode
+  [[ ! -L $1 ]] || return 1
+  meta="$(stat -c '%u %a' -- "$1" 2>/dev/null)" || return 1
+  [[ $meta =~ ^0[[:space:]][0-7]{3,4}$ ]] || return 1
+  mode=${meta#* }
+  (( (8#$mode & 022) == 0 ))
+}
+
+fwd_install_launcher() (
+  set +e
+  local bin=/usr/local/bin target tmp old line
+  target="$bin/fwd"
+  [[ ! -L $bin ]] && mkdir -p "$bin" && fwd_trusted_path "$bin" || exit 1
+  old="$(command -v fwd 2>/dev/null)"
+  [[ -z $old || $old == "$target" ]] || exit 1
+  if [[ -e $target || -L $target ]]; then
+    [[ -f $target ]] && fwd_trusted_path "$target" || exit 1
+    { IFS= read -r line && IFS= read -r line; } < "$target"
+    [[ $line == '# fwdpanel service selector' ]] || exit 1
+  fi
+  tmp="$(mktemp "$bin/.fwd.XXXXXXXX")" || exit 1
+  trap 'rm -f -- "$tmp"' EXIT
+  {
+    printf '%s\n' '#!/bin/bash' '# fwdpanel service selector' 'set +x' 'umask 077'
+    declare -f fwd_trusted_path
+    cat <<'FWD_SELECTOR'
+if [[ $(id -u) != 0 ]]; then echo '请使用 root 登录后再输入 fwd。'; exit 1; fi
+manager_kind() {
+  local file=$1 dir=${1%/*} first mark
+  [[ -f $file && -d $dir && ${dir##*/} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] || return 1
+  fwd_trusted_path "$dir" && fwd_trusted_path "$file" || return 1
+  { IFS= read -r first && IFS= read -r mark; } < "$file" || return 1
+  [[ $first == '#!/bin/bash' ]] || return 1
+  if [[ $dir == /opt/fwdpanel && $mark == '# fwdpanel address manager' ]]; then
+    echo '面板'
+  elif [[ $mark == '# fwdpanel node manager' ]]; then
+    echo "节点  ${dir##*/}"
+  else
+    return 1
+  fi
+}
+while :; do
+  fwd_trusted_path /opt || { echo '请检查 /opt 的属主及写入权限。'; exit 1; }
+  files=() labels=()
+  for file in /opt/*/manage.sh; do
+    label="$(manager_kind "$file")" || continue
+    if [[ $label == 面板 ]]; then
+      files=("$file" "${files[@]}"); labels=("$label" "${labels[@]}")
+    else
+      files+=("$file"); labels+=("$label")
+    fi
+  done
+  case ${#files[@]} in
+    0) echo '没有找到可管理的本机服务。请先用本项目的安装器安装或更新服务。'; exit 1 ;;
+    1) exec bash "${files[0]}" ;;
+  esac
+  printf '\n===== fwdpanel 本机管理 =====\n'
+  for i in "${!labels[@]}"; do printf '  %d) %s\n' "$((i+1))" "${labels[i]}"; done
+  printf '  0) 退出\n请输入服务编号 [0] '
+  IFS= read -r n || exit 0
+  [[ -n $n && $n != 0 ]] || exit 0
+  if [[ ! $n =~ ^[1-9][0-9]{0,5}$ ]] || (( n > ${#files[@]} )); then
+    echo '请从上方列表选择编号。'; continue
+  fi
+  file=${files[n-1]}
+  manager_kind "$file" >/dev/null || continue
+  bash "$file" || echo '本次管理操作未完成。'
+done
+FWD_SELECTOR
+  } > "$tmp" || exit 1
+  bash -n "$tmp" && chmod 700 "$tmp" && mv -f -- "$tmp" "$target" || exit 1
+  [[ $(command -v fwd) == "$target" ]]
+)
+fwd_menu_hint() {
+  if fwd_install_launcher 2>/dev/null; then
+    echo '以后只需输入 fwd，按数字管理本机面板和节点。'
+  else
+    echo "快捷命令 fwd 未注册（命令冲突、目录只读或权限不安全）。本机菜单入口  bash $DIR/manage.sh"
+  fi
+}
+# END FWD_MENU
+
 DIR=/opt/fwdpanel
 UNIT=/etc/systemd/system/fwdpanel.service
 
@@ -183,12 +268,28 @@ show_address() {
   fi
 }
 
+panel_lock() {
+  # 在 systemd 服务目录内共用一把锁。旧系统无 flock 时仍执行路径和归属核验。
+  if command -v flock >/dev/null 2>&1; then
+    local lock="${UNIT%/*}/.fwdpanel.lock"
+    [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || fail '面板维护锁异常'
+    exec 9>>"$lock"
+    flock -n 9 || fail '正在维护面板，请稍后重试'
+  fi
+}
+
 check_service_paths() {
+  local item
+  for item in "$DIR" "$DIR/panel" "$DIR/data" "$UNIT" "$DIR/manage.sh" "$DIR/data/database.yml"; do
+    if [[ -e $item ]]; then fwd_trusted_path "$item" || fail "面板路径属主或写入权限不安全"; fi
+  done
   [[ ! -L $UNIT && ! -L $DIR && ! -L $DIR/panel && ! -L $DIR/data && ! -L $DIR/manage.sh &&
      ! -L $DIR/data/database.yml && ! -L $DIR/data/admin-password.txt && ! -L $DIR/data/panel.db ]] ||
     fail "面板安装路径不能是符号链接"
   [[ ( ! -e $UNIT || -f $UNIT ) && ( ! -e $DIR/panel || -f $DIR/panel ) &&
      ( ! -e $DIR/data || -d $DIR/data ) ]] || fail "请检查面板安装目录和服务文件"
+  [[ -f $UNIT || ! -f $DIR/.removed/fwdpanel.service ]] ||
+    fail "检测到保留数据的卸载记录。请先在面板菜单选 6 → 5 恢复原配置，再升级。"
   [[ -f $UNIT || ! -e $DIR/data/database.yml ]] || fail "已有外部数据库配置但服务文件缺失，请先确认原有安装，避免切换数据库"
   if [ -e "$DIR/manage.sh" ]; then
     local line
@@ -215,7 +316,7 @@ rewrite_address() {
     }
     /^[[:space:]]*ExecStart[[:space:]]*=/ {
       starts++
-      if (!service || $1 != "ExecStart=" dir "/panel" || /["\047\\$%;]/) bad=1
+      if (!service || $1 != "ExecStart=" dir "/panel" || /["\047\$%;]/) bad=1
       for (i=2; i<=NF; i++) {
         if ($i == "-config" && $(i+1) == dir "/data/database.yml") {
           external++
@@ -323,8 +424,259 @@ manage_address() {
   show_address
 }
 
+# 安装和管理共用同一个服务模板。菜单只操作本安装器生成的单元，不执行用户提供的启动参数。
+panel_unit() {
+  cat <<UNIT
+[Unit]
+Description=forward panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$DIR/panel $1 $2
+WorkingDirectory=$3
+UMask=0077
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+panel_owned() {
+  local file=$1 exe=$2 addr suffix="" db="-db $DIR/data/panel.db" work=$DIR p
+  [[ -f $file && -f $exe && -x $exe && -d $DIR/data && ! -e $DIR/config.yml && ! -L $DIR/config.yml ]] || return 1
+  for p in "$DIR" "$DIR/manage.sh" "$DIR/data" "$file" "$exe"; do fwd_trusted_path "$p" || return 1; done
+  [[ $(head -c 4 "$exe") == "$(printf '\177ELF')" ]] || return 1
+  if [[ $file == "$UNIT" ]]; then
+    (check_service_paths; check_managed_unit) >/dev/null 2>&1 || return 1
+  fi
+  if [[ -e $DIR/data/database.yml || -L $DIR/data/database.yml ]]; then
+    [[ -f $DIR/data/database.yml ]] && fwd_trusted_path "$DIR/data/database.yml" &&
+      grep -Fxq '# fwdpanel database' "$DIR/data/database.yml" || return 1
+    db="-config $DIR/data/database.yml"
+    work="$DIR/data"
+  fi
+  addr="$(rewrite_address "" "$file")" || return 1
+  case "$addr" in
+    "-domain "*) select_address -domain "${addr#-domain }" || return 1 ;;
+    "-listen :"*) select_address -port "${addr#-listen :}" || return 1 ;;
+    *) return 1 ;;
+  esac
+  if grep -q ' -allow-register=false$' "$file"; then suffix=' -allow-register=false'
+  elif grep -q ' -allow-register=true$' "$file"; then suffix=' -allow-register=true'; fi
+  if grep -q ' -initial-profile=personal ' "$file"; then ARGS="-initial-profile=personal $ARGS"
+  elif grep -q ' -initial-profile=multi ' "$file"; then ARGS="-initial-profile=multi $ARGS"; fi
+  cmp -s "$file" <(panel_unit "$db" "$ARGS$suffix" "$work")
+}
+
+panel_version() {
+  local v
+  v="$("$1" -version </dev/null 2>/dev/null)" || return 1
+  [[ $v =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-dev)?$ ]] || return 1
+  printf '%s' "$v"
+}
+
+panel_status() {
+  local state=已停止 boot=未开启 ip
+  if [[ -d $REMOVED && ! -e $UNIT ]]; then echo '面板已卸载，数据和原程序仍在本机。选 6 → 5 可恢复。'; return; fi
+  if ! panel_owned "$UNIT" "$DIR/panel" 2>/dev/null; then
+    echo '无法确认本机面板的服务配置或文件权限。为保护数据，暂不提供自动操作。'
+    return
+  fi
+  if systemctl is-active --quiet fwdpanel 2>/dev/null; then state=运行中
+  elif systemctl is-failed --quiet fwdpanel 2>/dev/null; then state=启动失败; fi
+  if systemctl is-enabled --quiet fwdpanel 2>/dev/null; then boot=已开启; fi
+  echo "面板  $state    版本  $(panel_version "$DIR/panel" || echo 未知)    开机自启  $boot"
+  if [[ -n $DOMAIN ]]; then
+    echo "浏览器入口  https://${DOMAIN%%,*}"
+  else
+    ip="$(hostname -I 2>/dev/null || true)"
+    ip="${ip%% *}"
+    if [[ $ip =~ ^[0-9a-fA-F:]+$ && $ip == *:* ]]; then ip="[$ip]"
+    elif [[ ! $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ip=服务器IP; fi
+    echo "本机入口  http://$ip:$PORT  （公网请换成服务器公网 IP，建议使用 HTTPS）"
+  fi
+}
+
+panel_confirm() {
+  local answer
+  printf '%s 输入 y 确认，回车取消 [y/N] ' "$1"
+  if ! IFS= read -r answer || [[ ! $answer =~ ^([yY]|[yY][eE][sS])$ ]]; then echo '已取消'; exit 0; fi
+}
+
+panel_diagnose() {
+  echo '最近 100 条服务日志的故障摘要（不显示日志原文）'
+  command -v journalctl >/dev/null || { echo '本机没有日志查看工具。'; return; }
+  journalctl -u fwdpanel.service --no-pager -n 100 -o cat 2>/dev/null | awk '
+    { line=tolower($0) }
+    line ~ /address already in use/ { port++ }
+    line ~ /no space left|disk is full|permission denied/ { disk++ }
+    line ~ /certificate|acme|证书/ { cert++ }
+    line ~ /database|数据库|sqlstate/ { db++ }
+    END {
+      if (port) print "发现端口占用。检查其他网站或反向代理，必要时选 6 → 3 换端口。"
+      if (disk) print "检查磁盘可用空间和面板目录权限。"
+      if (cert) print "有证书相关记录。检查域名解析和防火墙是否放行 80、443。"
+      if (db) print "有数据库相关记录。检查连接、权限和可用空间，不要公开连接串。"
+      if (!(port+disk+cert+db)) print "没有可识别的日志线索。请检查服务状态、防火墙和网页入口。"
+    }'
+}
+
+panel_emergency() {
+  local option flag value
+  echo '----- 应急维护 -----'
+  echo '  1) 只换管理域名，保留旧域名和节点入口（已使用 HTTPS 时推荐）'
+  echo '  2) 重新设置全部 HTTPS 域名    3) 改为 HTTP 端口'
+  echo '  4) 找回管理员账号    5) 卸载或恢复（保留数据）    0) 返回'
+  printf '请选择 [0] '
+  IFS= read -r option || exit 0
+  case "$option" in
+    0|'') exit 0 ;;
+    5) panel_remove; return ;;
+  esac
+  panel_owned "$UNIT" "$DIR/panel" 2>/dev/null || fail '无法确认本机面板，未修改服务。'
+  case "$option" in
+    4) panel_account; return ;;
+    1) [[ -n $DOMAIN ]] || fail '当前是 HTTP，请选 2 设置 HTTPS。'
+       flag=-admin; printf '新管理域名（如 admin.example.com） ' ;;
+    2) flag=-domain; echo '未列出的旧域名会失效。请保留节点正在使用的域名。'
+       printf '管理域名在前，节点域名在后，用英文逗号分开 ' ;;
+    3) flag=-port; echo 'HTTP 不加密。如需保留原来的 HTTPS 入口，请先配置反向代理。'
+       printf '输入已放行的 HTTP 端口（1 至 65535） ' ;;
+    *) fail '请从上方菜单选择。' ;;
+  esac
+  IFS= read -r value && [[ -n $value ]] || exit 0
+  if [[ $flag == -port ]]; then
+    select_address -port "$value"
+    echo "新端口  $PORT"
+  else
+    [[ $flag != -admin || $value != *,* ]] || fail '只换管理域名时请填写一个域名。'
+    select_address -domain "$value"
+    echo "新域名  $DOMAIN"
+    echo "请先解析域名并放行 80、443，切换即同意 Let's Encrypt 自动申请证书的条款。"
+  fi
+  panel_confirm '将重启面板，地址填错可能导致网页或节点无法连接。确认切换？'
+  panel_owned "$UNIT" "$DIR/panel" 2>/dev/null || fail '服务配置已变化，未执行。'
+  bash "$DIR/manage.sh" "$flag" "$value" >/dev/null 2>&1 ||
+    fail '切换未完成。请确认服务运行中，检查原地址和节点域名，再选 5 排查。'
+  echo '切换完成，请在浏览器验证新入口，再检查节点是否在线。'
+}
+
+panel_account() {
+  local output path
+  echo '首次登录通常使用 admin。若安装时自定了密码，请用该密码登录。'
+  if [[ -f $DIR/data/admin-password.txt ]]; then
+    echo "自动生成的初始密码可用 root 在服务器文件管理器私下查看 $DIR/data/admin-password.txt。"
+  fi
+  echo '能登录时请到「个人中心 → 重置密码」。忘记密码可请另一位管理员到「用户管理 → 重置密码」。'
+  if [[ -f $DIR/data/database.yml ]]; then
+    echo '外部数据库或高可用部署请通过管理员网页找回，避免单机误改共享数据。'
+    return
+  fi
+  echo '仅本机默认 SQLite 可在此重置名为 admin 的账号。若账号已改名，请勿继续。'
+  [[ $(systemctl show --property=ActiveState --value fwdpanel.service 2>/dev/null) == inactive ]] ||
+    { echo '请先备份数据，选 3 停止面板后再选 6 → 4。'; return; }
+  panel_confirm '重置会使 admin 的现有登录失效。已备份并确认这是管理员账号？'
+  panel_owned "$UNIT" "$DIR/panel" 2>/dev/null && [[ ! -e $DIR/data/database.yml && -s $DIR/data/panel.db &&
+    $(systemctl show --property=ActiveState --value fwdpanel.service 2>/dev/null) == inactive ]] ||
+    fail '配置、数据库或服务状态已变化，已取消。'
+  for path in "$DIR/data"/panel.db{,-wal,-shm,-journal}; do
+    [[ ! -L $path && ! -e $path ]] || { [[ -f $path ]] && fwd_trusted_path "$path"; } ||
+      fail '本机数据文件不安全，已取消。'
+  done
+  cd "$DIR"
+  output="$(mktemp "$DIR/data/admin-recovery.XXXXXXXX")"
+  "$DIR/panel" -db "$DIR/data/panel.db" -reset-password admin </dev/null > "$output" 2>/dev/null &&
+    [[ -s $output ]] || fail '未确认密码重置成功。请检查账号和数据库状态。'
+  echo "用 root 在服务器文件管理器私下打开 $output 查看重置结果。"
+  echo '选 2 启动面板，登录后立即修改密码并删除密码文件。不要分享文件或截图。'
+}
+
+panel_move() {
+  # 只迁移程序和单元文件，第二步失败时把第一项移回，始终拒绝覆盖现有文件。
+  [[ ! -e $3 && ! -L $3 && ! -e $4 && ! -L $4 ]] || fail '目标文件已存在，已取消。'
+  mv -n -- "$1" "$3" && [[ ! -e $1 ]] || fail '程序移动失败。'
+  if ! mv -n -- "$2" "$4" || [[ -e $2 ]]; then
+    mv -n -- "$3" "$1"
+    fail '服务文件移动失败，请核对面板状态。'
+  fi
+}
+
+panel_remove() {
+  local exe="$REMOVED/panel" unit="$REMOVED/fwdpanel.service"
+  if [[ -d $REMOVED ]]; then
+    fwd_trusted_path "$REMOVED" && panel_owned "$unit" "$exe" 2>/dev/null &&
+      [[ ! -e $UNIT && ! -L $UNIT && ! -e $DIR/panel && ! -L $DIR/panel ]] ||
+      fail '无法核对原程序或配置，保留所有文件。'
+    panel_confirm '确认恢复本机原程序和配置、立即启动并开启自启？'
+    panel_move "$exe" "$unit" "$DIR/panel" "$UNIT"
+    rmdir "$REMOVED" 2>/dev/null || true
+    systemctl daemon-reload >/dev/null 2>&1 && panel_owned "$UNIT" "$DIR/panel" 2>/dev/null &&
+      systemctl enable --now fwdpanel >/dev/null 2>&1 || fail '文件已恢复，启动未完成，请检查服务状态。'
+    echo '面板已恢复。'
+    return
+  fi
+  echo '卸载将停止面板并取消开机自启，网页和节点管理将不可用。'
+  echo "保留 $DIR/data、外部数据库和管理菜单。原程序及服务文件将移至 $REMOVED。"
+  panel_confirm '已备份，确认卸载并保留数据？'
+  panel_owned "$UNIT" "$DIR/panel" 2>/dev/null && mkdir -m 700 -- "$REMOVED" ||
+    fail '配置已变化或恢复目录已存在，已取消。'
+  trap 'rmdir "$REMOVED" 2>/dev/null || true' EXIT
+  systemctl stop fwdpanel >/dev/null 2>&1 && systemctl disable fwdpanel >/dev/null 2>&1 ||
+    fail '停用服务未完成，保留原程序和配置。'
+  panel_move "$DIR/panel" "$UNIT" "$exe" "$unit"
+  systemctl daemon-reload >/dev/null 2>&1 || fail '系统服务列表刷新失败，数据已保留。'
+  echo '已卸载并保留数据。需要恢复时，在本菜单选 6 → 5。'
+}
+
+panel_action() {
+  local op
+  case "$1" in
+    1) [[ -f $UNIT ]] || return 0
+       echo '请在浏览器打开下方入口。站点设置、节点和用户管理都在网页的「管理」菜单。'
+       echo '升级前请备份配置和数据库，再到「仪表盘 → 版本 → 检查更新」。'; return ;;
+    5) panel_diagnose; return ;;
+    6) panel_emergency; return ;;
+  esac
+  case "$1" in
+    2) op=start; panel_confirm '确认启动面板？' ;;
+    3) op=stop; panel_confirm '网页和节点管理将暂时不可用。确认停止面板？' ;;
+    4) op=restart; panel_confirm '网页和节点管理将短暂中断。确认重启面板？' ;;
+  esac
+  panel_owned "$UNIT" "$DIR/panel" 2>/dev/null || fail '无法确认本机面板，未修改服务。'
+  systemctl "$op" fwdpanel >/dev/null 2>&1 || fail '操作失败，请选 5 查看故障摘要。'
+  echo '服务操作已执行，请核对下方状态。'
+}
+
+panel_menu() {
+  local choice REMOVED="$DIR/.removed"
+  if [[ $# -gt 0 && ( $# -ne 1 || $1 != --menu ) ]]; then manage_address "$@"; return; fi
+  [[ ${BASH_SOURCE[0]} == "$DIR/manage.sh" && $0 == "$DIR/manage.sh" && $(id -u) == 0 ]] || fail '请以 root 输入 fwd 打开本机菜单。'
+  unset MIGRATE BASH_ENV ENV CDPATH
+  while :; do
+    printf '\n===== 面板管理 =====\n'
+    panel_status
+    echo '  1) 查看状态和网页入口    2) 启动    3) 停止    4) 重启'
+    echo '  5) 故障摘要    6) 应急维护（地址、账号、卸载或恢复）    0) 返回'
+    printf '请输入面板操作编号 [0] '
+    IFS= read -r choice || return 0
+    case "$choice" in
+      0|'') return 0 ;;
+      [1-6]) # 每次操作独立处理退出、失败和临时文件，完成后回到菜单。
+        set +e
+        (set -e; panel_action "$choice")
+        set -e ;;
+      *) echo '请输入 0 至 6 之间的数字。' ;;
+    esac
+  done
+}
+
 PORT="" DOMAIN="" ARGS="" KEEP_EXEC="" ADVANCED=0
 DATABASE=SQLite DB_DSN="" HA_ID="" NEW_ADMIN_PASSWORD="" REGISTER=true
+PROFILE=personal
 DB_FILE="$DIR/data/database.yml"
 ARGC=$#
 if [ "$#" = 1 ] && [[ $1 == -h || $1 == --help ]]; then
@@ -351,6 +703,7 @@ if [ -z "$SRC" ] || [ ! -f "$SRC/panel" ]; then
   ONLINE=1
 fi
 
+panel_lock
 check_service_paths
 ask() { # 提示语 默认值 -> 用户输入（回车取默认值）
   read -r -p "$1" REPLY </dev/tty || fail "未读取到输入，已取消"
@@ -421,7 +774,7 @@ choose_database() {
     [[ $REPLY =~ ^mysql://.+@(tcp|unix)\([^\)]+\)/[^/?[:space:]]+(\?.*)?$ ]] ||
       fail "请检查 MySQL 连接串，包含协议、服务器地址和库名"
   else
-    [[ $REPLY =~ ^postgres://[^/[:space:]]+/[^/?[:space:]]+(\?[^[:space:]]*)?$ ||
+    [[ $REPLY =~ ^postgres(ql)?://[^/[:space:]]+/[^/?[:space:]]+(\?[^[:space:]]*)?$ ||
        ( $REPLY == postgres://host=?* && $REPLY == *" dbname="?* ) ]] ||
       fail "请检查 PostgreSQL 连接串，包含协议、服务器地址和库名"
   fi
@@ -476,11 +829,16 @@ if [ "$ARGC" = "0" ] && [ -f "$UNIT" ]; then
 elif [ "$ARGC" = "0" ] && [ -t 0 ]; then
   # 引导模式：没带参数、又是在终端里运行
   echo "===== 面板安装向导 ====="
-  echo "快捷安装使用 SQLite，允许用户注册，自动生成首次登录密码。"
+  echo "快捷安装使用 SQLite，默认个人自用，关闭公开注册。空库自动生成首次登录密码。"
   echo "  1) 域名 + 自动 HTTPS（推荐。域名需要已经解析到这台服务器，并放行 80 和 443 端口）"
   echo "  2) IP + 端口，HTTP（不加密，只建议测试时用）"
   echo "  3) 高级安装（访问方式、数据库或高可用、用户注册、初始密码和在线下载代理）"
-  ask '请选择 [1/2/3]，默认 2: ' 2
+  echo "  4) 多用户运营（允许注册，普通用户新规则仅限公网，可在网页调整）"
+  ask '请选择 [1/2/3/4]，默认 2: ' 2
+  if [ "$REPLY" = 4 ]; then
+    PROFILE=multi
+    ask '访问方式 1 域名 + 自动 HTTPS，2 IP + HTTP 端口，默认 1: ' 1
+  fi
   if [ "$REPLY" = 3 ]; then
     ADVANCED=1
     ask '访问方式 1 域名 + 自动 HTTPS，2 IP + HTTP 端口，默认 2: ' 2
@@ -504,7 +862,8 @@ elif [ "$ARGC" = "0" ] && [ -t 0 ]; then
   if [ -n "$HA_ID" ]; then
     echo "主备选举由数据库协调。请确保各入口只把流量发给 /readyz 返回 200 的主面板。"
   fi
-  if [ "$REGISTER" = true ]; then echo "用户注册  允许，可在站点设置中关闭"
+  if [[ $ADVANCED = 0 && $PROFILE = personal ]]; then echo "个人自用  默认关闭注册，可在网页设置中开启"
+  elif [ "$REGISTER" = true ]; then echo "用户注册  允许，可在站点设置中关闭"
   else echo "用户注册  由启动参数 -allow-register=false 禁用"; fi
   if [ -n "$NEW_ADMIN_PASSWORD" ]; then echo "管理员  admin，使用自定密码，不生成密码文件"
   elif fresh_install; then echo "管理员  空库自动生成 admin 和密码文件，已有用户时保留原账号"
@@ -522,6 +881,9 @@ elif [ "$ARGC" = "0" ] && [ -t 0 ]; then
   fi
 fi
 if [ -z "$ARGS" ] && [ -z "$KEEP_EXEC" ]; then select_address -port 8080; fi
+if [[ $ADVANCED = 0 && ! -f $UNIT ]] && fresh_install; then
+  ARGS="-initial-profile=$PROFILE $ARGS"
+fi
 fwd_install_deps panel "$ONLINE"
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=amd64 ;;
@@ -603,7 +965,7 @@ case "$ARCH:$MACHINE" in
   *) fail "面板程序与本机架构不匹配" ;;
 esac
 chmod 700 "$TMP/panel"
-# 生成独立的本机管理入口，不包含安装和下载逻辑。兼容 bash <(curl ...) 启动。
+# 生成独立的本机管理入口。兼容 bash <(curl ...) 启动。
 {
   echo '#!/bin/bash'
   echo '# fwdpanel address manager'
@@ -611,9 +973,12 @@ chmod 700 "$TMP/panel"
   echo 'set -e'
   echo 'umask 077'
   printf 'DIR=%q\nUNIT=%q\n' "$DIR" "$UNIT"
-  declare -f fail normalize_domains select_address show_address check_service_paths \
-    rewrite_address check_managed_unit restore_address manage_address
-  echo 'manage_address "$@"'
+  declare -f fail fwd_trusted_path panel_lock normalize_domains select_address show_address check_service_paths \
+    rewrite_address check_managed_unit restore_address manage_address \
+    panel_unit panel_owned panel_version panel_status panel_confirm panel_diagnose panel_emergency \
+    panel_account panel_move panel_remove panel_action panel_menu
+  echo 'panel_lock'
+  echo 'panel_menu "$@"'
 } > "$TMP/manage.sh"
 bash -n "$TMP/manage.sh"
 chmod 700 "$TMP/manage.sh"
@@ -642,23 +1007,7 @@ elif [ ! -f "$UNIT" ]; then
     WORK_DIR="$DIR/data"
     DB_ARGS="-config $DB_FILE"
   fi
-  cat > "$TMP/unit" <<UNIT
-[Unit]
-Description=forward panel
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=$DIR/panel $DB_ARGS $ARGS
-WorkingDirectory=$WORK_DIR
-UMask=0077
-Restart=always
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+  panel_unit "$DB_ARGS" "$ARGS" "$WORK_DIR" > "$TMP/unit"
   chmod 644 "$TMP/unit"
 fi
 mkdir -p "$DIR/data"
@@ -762,7 +1111,7 @@ if [ "$CUSTOM_PASSWORD" = 1 ]; then
 elif [ -f "$DIR/data/admin-password.txt" ]; then
   echo "管理员 admin 的初始密码保存在 $DIR/data/admin-password.txt，首次登录后请修改密码并删除密码文件。"
 fi
-echo "查看日志:  journalctl -fu fwdpanel"
+echo '日常配置请在网页面板中完成，服务维护和访问地址恢复可用本机菜单。'
 if [ -f "$DB_FILE" ]; then
   echo "外部数据库配置  $DB_FILE（含敏感信息）。请分别备份外部数据库和 $DIR/data。"
   if grep -q '^ha-id:' "$DB_FILE"; then
@@ -773,6 +1122,4 @@ if [ -f "$DB_FILE" ]; then
 else
   echo "数据目录  $DIR/data。请备份数据、自定义配置及使用中的外部数据库。"
 fi
-echo "切换管理域名并保留旧地址  bash $DIR/manage.sh -admin new.example.com"
-echo "设置完整域名列表  bash $DIR/manage.sh -domain admin.example.com,node.example.com"
-echo "切换 HTTP 端口  bash $DIR/manage.sh -port 8080"
+fwd_menu_hint

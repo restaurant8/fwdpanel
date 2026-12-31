@@ -62,7 +62,7 @@ func loadNodeConfig(fs *flag.FlagSet, path string) error {
 	}
 	for k, v := range values {
 		switch k {
-		case "base-url", "token", "connect-host", "name", "enable-terminal", "enable-restart", "enable-upgrade", "hot-upgrade", "tunnel-port", "ws-port", "tls-port", "udp-port", "rev-port", "connect-ws-port", "connect-tls-port", "connect-udp-port", "connect-rev-port", "is-outbound", "default-weight",
+		case "base-url", "token", "connect-host", "name", "enable-terminal", "enable-restart", "enable-upgrade", "enable-uninstall", "hot-upgrade", "tunnel-port", "ws-port", "tls-port", "udp-port", "rev-port", "connect-ws-port", "connect-tls-port", "connect-udp-port", "connect-rev-port", "is-outbound", "default-weight",
 			"direct-port", "connect-direct-port", "use-ech", "ech-query-name", "multi-listen", "recovery-ttl":
 		default:
 			return fmt.Errorf("未知节点配置项 %q", k)

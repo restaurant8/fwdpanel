@@ -34,6 +34,7 @@ export type HealingPolicy = Record<keyof typeof limits, number> & {
   revision: number; enabled: boolean; auto_restart: boolean
 }
 export interface ServiceNode {
+  hot_block?: string; hot_upgrade?: boolean; draining?: number; terminal_enabled?: boolean; uninstall_enabled?: boolean; upgrade_enabled?: boolean
   id: number; name: string; group_id: number; group_name: string; type: GroupType; version: string
   online: boolean; connected: boolean; last_seen: number; reported_at: number; boot: string
   uptime_sec: number; sync_age_sec: number; generation: number; faults: number; active: number
@@ -63,6 +64,9 @@ export function checkPolicy(p: HealingPolicy) {
 function checkNode(n: ServiceNode) {
   return n && id(n.id) && id(n.group_id) && ['monitor', 'in', 'out', 'chain'].includes(n.type)
     && [n.name, n.group_name, n.version, n.boot].every((s) => typeof s === 'string')
+    && (n.hot_block === undefined || (typeof n.hot_block === 'string' && n.hot_block.length <= 240))
+    && [n.hot_upgrade, n.upgrade_enabled, n.terminal_enabled, n.uninstall_enabled].every((v) => v === undefined || typeof v === 'boolean')
+    && (n.draining === undefined || (count(n.draining) && n.draining <= n.active))
     && (!n.boot || bootID.test(n.boot)) && has(serviceStates, n.state) && checkPolicy(n.policy)
     && [n.online, n.connected, n.can_refresh, n.can_restart, n.restart_enabled].every((v) => typeof v === 'boolean')
     && [n.last_seen, n.reported_at, n.uptime_sec, n.sync_age_sec, n.generation, n.faults, n.active,

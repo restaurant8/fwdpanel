@@ -27,20 +27,20 @@ function Guidance({ action }: { action: Action }) {
   </div>
   if (action === 'refresh') return <div className="rh-caption">按批重新同步节点规则，无需重启或等待会话结束。</div>
   if (action === 'restart') return <div className="rh-caption">
-    等待会话结束后再重启，每批同一设备组最多一台。需在节点本机开启 <code>-enable-restart</code>。
+    等待会话结束后再重启，每批同一设备组最多一台。在节点运行 <code>fwd</code>，选择本机设置（8）→ 远程重启（4）授权。
   </div>
   return <div className="rh-caption">
     首台验证通过后再分批升级，每批同一设备组最多一台。支持 TCP 接管的节点可以保留长连接升级。
     <details>
       <summary>升级条件与回滚范围</summary>
       仅可升级至面板提供的更高版本。升级包来自面板内置程序或管理员指定的 <code>-dist</code> 目录。
-      未上报回滚能力的旧节点需先手动升级一次。请在节点启动时添加 <code>-enable-upgrade</code>，
-      或在 <code>config.yml</code> 中设置 <code>enable-upgrade: true</code> 后重启。
+      未上报回滚能力的旧节点需先手动升级一次。在节点运行 <code>fwd</code>，选择本机设置（8）→ 滚动升级（5）。
+      也可以启动时添加 <code>-enable-upgrade</code>，仅支持已验证的 HTTPS 或直连本机面板。
       <code>DISABLE_EXECUTE=1</code> 和 <code>LOCAL_DEMO=1</code> 均禁止升级。
       接管时，旧进程在验证期间继续提供服务。新版接收新连接，旧连接结束后旧进程退出。
       活跃 UDP、纯 UDP 监听、反向隧道、原生 DTLS 出口、有限速或连接数、IP 数限制的入口以及旧节点均走空闲升级。
       从旧版首次升级后，在空闲时正常重启一次节点即可启用新版看护。添加 <code>-hot-upgrade=false</code> 可保留空闲升级。
-      新版本启动或验证失败时，节点会尝试恢复原版本。失败或超时将停止后续批次，已成功的节点不回退。
+      新版本启动或验证失败时，节点会尝试恢复原版本。失败或超时将停止后续批次，已成功的节点不回退。任一目标被移除、隐藏或撤权后，计划将停止派发。
     </details>
   </div>
 }
@@ -139,6 +139,7 @@ function Targets({ data, stale, reload, params, showPlan }: Props) {
           <small>活动会话 {n.online && n.connected && n.boot ? n.active : '—'}</small>
           {!!n.draining && <small>旧进程仍在转发 {n.draining} 个连接</small>}
           {action === 'upgrade' && n.hot_upgrade && !n.can_upgrade && <small>已支持 TCP 接管</small>}
+          {action === 'upgrade' && !n.hot_upgrade && n.hot_block && n.state !== 'stale' && <small>{n.hot_block}</small>}
         </> },
         { title: '故障自愈', width: '14%', render: (n) => <>
           {n.policy.enabled ? '已启用' : '已暂停'}<small>{n.policy.auto_restart ? '含自动重启' : '仅同步'}</small>
@@ -149,7 +150,7 @@ function Targets({ data, stale, reload, params, showPlan }: Props) {
             {n.plan_id > 0 && <Button type="link" size="small" onClick={() => showPlan(n.plan_id)}>查看任务</Button>}</div>
           return <div className="rh-inline">
             <Tag color={waitsForIdle(n, action) ? 'gold' : 'success'}>
-              {handoff(n, action) ? 'TCP 无损接管' : waitsForIdle(n, action) ? '等待会话结束' : action === 'upgrade' ? '空闲升级' : '可' + operations[action]}
+              {handoff(n, action) ? 'TCP 热接管' : waitsForIdle(n, action) ? '等待会话结束' : action === 'upgrade' ? '空闲升级' : '可' + operations[action]}
             </Tag>
             {action === 'upgrade' && issues.has(n.id) && (targets[0]?.id === n.id
               ? <Tag color="blue">首台验证</Tag>

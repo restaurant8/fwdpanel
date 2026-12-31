@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // 面板在线升级：管理员在仪表盘点「一键升级」，面板从 GitHub Releases 下载最新的发布包，
@@ -28,7 +31,14 @@ import (
 // updateRepo 是发布包所在的 GitHub 仓库，可用启动参数 -update-repo 修改；留空则关闭在线升级。
 var updateRepo = "restaurant8/fwdpanel"
 
-var updateClient = &http.Client{Timeout: 10 * time.Minute}
+var panelHTTP *http.Server
+var restartComplete = make(chan struct{})
+var updateClient = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	if len(via) >= 8 || req.URL.Scheme != "https" || req.URL.User != nil {
+		return errors.New("无效的发布包重定向")
+	}
+	return nil
+}}
 
 var latestCache struct {
 	mu  sync.Mutex
@@ -46,7 +56,7 @@ func latestTag(refresh bool) (string, error) {
 	c := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := c.Get("https://github.com/" + updateRepo + "/releases/latest")
 	if err != nil {
-		return "", fmt.Errorf("连接 GitHub 失败: %v", err)
+		return "", errors.New("连接发布服务失败")
 	}
 	res.Body.Close()
 	tag, err := stableReleaseTag(res, updateRepo)
@@ -117,7 +127,12 @@ func handleAdminUpdateApply(c *gin.Context) {
 		fail(c, 409, "正在升级中，请稍候")
 		return
 	}
-	defer updateMu.Unlock()
+	committed := false
+	defer func() {
+		if !committed {
+			updateMu.Unlock()
+		}
+	}()
 	tag, err := latestTag(true)
 	if err != nil {
 		fail(c, 502, err.Error())
@@ -127,15 +142,22 @@ func handleAdminUpdateApply(c *gin.Context) {
 		fail(c, 400, "已经是最新版本")
 		return
 	}
-	exe, err := downloadPanel(tag)
+	exe, err := downloadPanel(tag, func() error {
+		return adminWrite(c, func(*gorm.DB) error { return nil })
+	})
 	if err != nil {
-		fail(c, 502, "升级失败: "+err.Error())
+		fail(c, 502, "升级失败，请核对发布包校验信息和程序目录权限")
 		return
 	}
-	log.Printf("管理员 %s 把面板升级到 %s，正在重启", me(c).Username, tag)
+	committed = true
+	log.Printf("管理员 #%d 升级面板到 %s", me(c).ID, tag)
 	c.JSON(200, gin.H{"ok": true, "version": strings.TrimPrefix(tag, "v")})
 	go func() {
-		time.Sleep(time.Second) // 等响应发出去
+		if panelHTTP != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			_ = panelHTTP.Shutdown(ctx)
+			cancel()
+		}
 		if sqlDB, err := db.DB(); err == nil {
 			sqlDB.Close()
 		}
@@ -146,7 +168,7 @@ func handleAdminUpdateApply(c *gin.Context) {
 }
 
 // downloadPanel 下载并校验 tag 版本的发布包，把里面的 panel 换到当前程序的位置，返回程序路径。
-func downloadPanel(tag string) (string, error) {
+func downloadPanel(tag string, authorize func() error) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -178,15 +200,14 @@ func downloadPanel(tag string) (string, error) {
 	if res.StatusCode != 200 {
 		return "", fmt.Errorf("下载 %s 失败 (HTTP %d)", pkg, res.StatusCode)
 	}
-	tgz := exe + ".download"
-	defer os.Remove(tgz)
-	f, err := os.OpenFile(tgz, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(exe), ".panel-download-*")
 	if err != nil {
 		return "", err
 	}
+	defer os.Remove(f.Name())
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), res.Body); err != nil {
+	if n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(res.Body, 256<<20+1)); err != nil || n > 256<<20 {
 		return "", fmt.Errorf("下载中断: %v", err)
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
@@ -200,8 +221,9 @@ func downloadPanel(tag string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tr := tar.NewReader(gz)
-	tmp := exe + ".new"
+	defer gz.Close()
+	tr := tar.NewReader(io.LimitReader(gz, 320<<20))
+	var tmp string
 	for {
 		hdr, err := tr.Next()
 		if err != nil {
@@ -210,21 +232,43 @@ func downloadPanel(tag string) (string, error) {
 		if hdr.Name != "fwdpanel/panel" {
 			continue
 		}
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if hdr.Typeflag != tar.TypeReg || hdr.Size > 256<<20 || hdr.Size < 1<<20 {
+			return "", errors.New("面板文件类型或大小无效")
+		}
+		out, err := os.CreateTemp(filepath.Dir(exe), ".panel-new-*")
 		if err != nil {
 			return "", err
 		}
+		tmp = out.Name()
+		defer os.Remove(tmp)
 		n, err := io.Copy(out, tr)
-		out.Close()
-		if err != nil || n < 1<<20 {
-			os.Remove(tmp)
+		if err == nil {
+			err = out.Chmod(0700)
+		}
+		if err == nil {
+			err = out.Sync()
+		}
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil || n != hdr.Size {
 			return "", fmt.Errorf("解压失败: %v", err)
 		}
 		break
 	}
+	// 下载可能耗时数分钟。落盘替换前重新验证操作人，期间不持有数据库锁。
+	if err := authorize(); err != nil {
+		return "", err
+	}
 	// 留一份旧程序，升级后有问题可以手动换回
-	os.Remove(exe + ".bak")
-	os.Link(exe, exe+".bak")
+	backup := tmp + ".bak"
+	if err := os.Link(exe, backup); err != nil {
+		return "", err
+	}
+	defer os.Remove(backup)
+	if err := os.Rename(backup, exe+".bak"); err != nil {
+		return "", err
+	}
 	if err := os.Rename(tmp, exe); err != nil {
 		return "", err
 	}

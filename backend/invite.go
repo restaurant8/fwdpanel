@@ -1,9 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 邀请注册与返利。
@@ -27,81 +32,157 @@ func loadInvite() inviteConfig {
 	return c
 }
 
-// inviteCodeOf 返回用户的邀请码，没有就生成一个。
-func inviteCodeOf(u *User) string {
-	if u.InviteCode == "" {
-		u.InviteCode = randHex(5)
-		db.Model(u).Update("invite_code", u.InviteCode)
+// 调用方在事务内已锁定最新的用户行，保证并发查看只生成一次且提交后再返回。
+func inviteCodeOf(tx *gorm.DB, u *User) error {
+	if u.InviteCode != "" {
+		return nil
 	}
-	return u.InviteCode
+	u.InviteCode = randHex(8)
+	return tx.Model(u).Update("invite_code", u.InviteCode).Error
 }
 
-// resolveInviter 在注册时根据邀请码找到邀请人。返回 (邀请人ID, 是否允许注册, 提示)。
-func resolveInviter(code string) (uint, bool, string) {
-	policy := loadSite().RegisterPolicy
-	if policy == 1 || !loadInvite().Enabled {
-		if policy == 2 {
-			return 0, false, "本站仅开放邀请注册，但邀请功能没有启用"
-		}
-		return 0, true, ""
+// 只有缺少配置才沿用默认值，读库失败或记录损坏时不允许绕过邀请与验证码策略。
+func registrationSite(tx *gorm.DB) (siteSettings, error) {
+	var s siteSettings
+	if err := readKV(tx, "site", &s); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return s, err
 	}
-	var inviter User
-	if code != "" && db.First(&inviter, "invite_code = ?", code).Error == nil {
-		return inviter.ID, true, ""
+	if !allowRegister || s.AllowRegister != nil && !*s.AllowRegister {
+		return s, writeError{403, "本站未开放注册"}
+	}
+	return s, nil
+}
+
+// 注册前检查一次，保存时在事务内锁住邀请人重新核对，避免已撤销的邀请继续建立返利关系。
+func resolveInviter(tx *gorm.DB, policy int, code string) (uint, error) {
+	if policy == 1 || policy == 0 && code == "" {
+		return 0, nil
+	}
+	var cfg inviteConfig
+	if err := readKV(tx.Session(&gorm.Session{}), "invite", &cfg); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, err
+	}
+	if cfg.Enabled && code != "" && len(code) <= 16 {
+		var inviters []User
+		if err := tx.Select("id", "invite_code").Where("invite_code = ? AND enabled = ?", code, true).Limit(2).Find(&inviters).Error; err != nil {
+			return 0, err
+		}
+		if len(inviters) == 1 && inviters[0].InviteCode == code {
+			return inviters[0].ID, nil
+		}
 	}
 	if policy == 2 {
-		return 0, false, "本站仅开放邀请注册，请使用有效的邀请链接"
+		return 0, writeError{403, "本站仅开放邀请注册，请使用有效的邀请链接"}
 	}
-	return 0, true, ""
+	return 0, nil
 }
 
-// inviteRebate 在被邀请人的充值到账后给邀请人返利。调用方已持有 shopMu。
-func inviteRebate(o *Order) {
-	cfg := loadInvite()
+// 与订单状态和用户余额在同一事务内。提交后才发送通知。
+func inviteRebate(tx *gorm.DB, u *User, o *Order) (func(), error) {
+	if u.InviterID == 0 || u.InviterID == u.ID {
+		return nil, nil
+	}
+	var cfg inviteConfig
+	if err := readKV(tx, "invite", &cfg); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
 	if !cfg.Enabled || cfg.Rate <= 0 {
-		return
+		return nil, nil
 	}
-	var u, inviter User
-	if db.First(&u, o.UserID).Error != nil || u.InviterID == 0 || db.First(&inviter, u.InviterID).Error != nil {
-		return
+	if cfg.Rate > 100 {
+		return nil, shopError("返利比例无效")
 	}
-	if cfg.ForceTG && inviter.TGChatID == 0 {
-		return
+	var inviter User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&inviter, u.InviterID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !inviter.Enabled || cfg.ForceTG && inviter.TGChatID == 0 {
+		return nil, nil
 	}
 	if !cfg.Loop {
 		var n int64
-		if db.Model(&Order{}).Where("user_id = ? AND type = ? AND status = ?", u.ID, "充值", "已完成").Count(&n); n > 1 {
-			return // 不是第一笔充值
+		if err := tx.Model(&Order{}).Where("user_id = ? AND type = ? AND status = ?", u.ID, "充值", "已完成").Count(&n).Error; err != nil {
+			return nil, err
+		}
+		if n != 1 {
+			return nil, nil
 		}
 	}
-	amount := float64(int(o.Amount*cfg.Rate+0.5)) / 100
+	amount := math.Round(o.Amount*cfg.Rate) / 100
 	if amount <= 0 {
-		return
+		return nil, nil
 	}
-	db.Model(&inviter).Update("balance", gormExprAdd("balance", amount))
-	addOrder(inviter.ID, "邀请返利", fmt.Sprintf("%s (#%d) 充值 %.2f 元", u.Username, u.ID, o.Amount), amount)
-	notifyUser(&inviter, fmt.Sprintf("你邀请的用户 %s 充值了 %.2f 元，你获得返利 %.2f 元。", u.Username, o.Amount, amount))
+	if err := walletChange(tx, &inviter, amount); err != nil {
+		return nil, err
+	}
+	if err := addOrder(tx, inviter.ID, "邀请返利", fmt.Sprintf("充值订单 %s", o.No), amount); err != nil {
+		return nil, err
+	}
+	return func() { notifyUser(&inviter, fmt.Sprintf("邀请返利 %.2f 元已到账。", amount)) }, nil
 }
 
 // handleMyInvite 返回当前用户的邀请码和已邀请人数。
 func handleMyInvite(c *gin.Context) {
-	u := freshUser(c)
+	u := me(c)
 	var n int64
-	db.Model(&User{}).Where("inviter_id = ?", u.ID).Count(&n)
+	if dbFail(c, db.Model(&User{}).Where("inviter_id = ?", u.ID).Count(&n).Error) {
+		return
+	}
+	code := u.InviteCode
+	if code == "" {
+		err := db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			var fresh User
+			if err := lockRow(tx).First(&fresh, "id=? AND enabled=?", u.ID, true).Error; err != nil {
+				return err
+			}
+			if err := inviteCodeOf(tx, &fresh); err != nil {
+				return err
+			}
+			code = fresh.InviteCode
+			return nil
+		})
+		if writeFailed(c, err, "用户不存在或已停用") {
+			return
+		}
+	}
 	cfg := loadInvite()
-	c.JSON(200, gin.H{"enabled": cfg.Enabled && loadSite().RegisterPolicy != 1, "code": inviteCodeOf(u), "invited": n, "rate": cfg.Rate})
+	c.JSON(200, gin.H{"enabled": cfg.Enabled && loadSite().RegisterPolicy != 1, "code": code, "invited": n, "rate": cfg.Rate})
 }
 
 // handleAdminUserInvite 管理员查看某个用户的邀请信息。
 func handleAdminUserInvite(c *gin.Context) {
+	type invitedAccount struct {
+		ID        uint      `json:"id"`
+		Username  string    `json:"username"`
+		CreatedAt time.Time `json:"created_at"`
+	}
 	var u User
-	if db.First(&u, c.Param("id")).Error != nil {
-		fail(c, 404, "用户不存在")
+	var inviter string
+	invited := []invitedAccount{}
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		var err error
+		u, err = lockedUser(tx, c.Param("id"))
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&User{}).Select("id", "username", "created_at").Where("inviter_id=?", u.ID).Order("id desc").Find(&invited).Error; err != nil {
+			return err
+		}
+		if u.InviterID != 0 {
+			if err := tx.Model(&User{}).Select("username").Where("id=?", u.InviterID).Scan(&inviter).Error; err != nil {
+				return err
+			}
+		}
+		return inviteCodeOf(tx, &u)
+	})
+	if writeFailed(c, err, "用户不存在") {
 		return
 	}
-	invited := []User{}
-	db.Select("id", "username", "created_at").Where("inviter_id = ?", u.ID).Order("id desc").Find(&invited)
-	var inviter User
-	db.Select("id", "username").First(&inviter, u.InviterID)
-	c.JSON(200, gin.H{"code": inviteCodeOf(&u), "invited": invited, "inviter": inviter.Username, "inviter_id": u.InviterID})
+	c.JSON(200, gin.H{"code": u.InviteCode, "invited": invited, "inviter": inviter, "inviter_id": u.InviterID})
 }

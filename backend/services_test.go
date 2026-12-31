@@ -15,6 +15,9 @@ func serviceFixture(t *testing.T, now int64) (*User, *nodeConn, serviceReport) {
 	t.Helper()
 	u := sampleDB(t)
 	u.Admin = true
+	if err := db.Model(u).Update("admin", true).Error; err != nil {
+		t.Fatal(err)
+	}
 	n := Node{ID: 1, GroupID: 1, UID: "private-identity", Name: "local", LastSeen: time.Unix(now, 0), Version: nodeVersion}
 	if err := db.Create(&n).Error; err != nil {
 		t.Fatal(err)

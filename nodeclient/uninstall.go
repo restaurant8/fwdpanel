@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -18,20 +19,23 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 const uninstallJobPrefix = "fwdpanel-uninstall-"
 
-var installedNameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,242}$`)
+var installedNameRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$`)
 
 type uninstallJob struct {
-	Service  string
-	PID      int
-	Panel    string
-	Token    string
-	ECH      string
-	Proxy    string
-	Deadline time.Time
+	Authorized bool
+	Service    string
+	PID        int
+	Panel      string
+	Token      string
+	ECH        string
+	Proxy      string
+	Deadline   time.Time
 }
 
 func validUninstallToken(token string) bool {
@@ -96,7 +100,7 @@ func systemctlRun(timeout time.Duration, args ...string) (string, error) {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("systemctl %s 超时", args[0])
 		}
-		return "", fmt.Errorf("systemctl %s: %w %s", args[0], err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("systemctl %s 执行失败: %w", args[0], err)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -122,7 +126,7 @@ func verifyNodeService(service string, pid int) error {
 	}
 
 	out, err := systemctlRun(8*time.Second, "show",
-		"--property=Id,MainPID,FragmentPath,WorkingDirectory,ExecStart", "--", unit)
+		"--property=Id,MainPID,FragmentPath,WorkingDirectory,ExecStart,DropInPaths", "--", unit)
 	if err != nil {
 		return err
 	}
@@ -134,7 +138,7 @@ func verifyNodeService(service string, pid int) error {
 	}
 	mainPID := properties["MainPID"]
 	sameProcess := mainPID == strconv.Itoa(pid) || supervisedBy(pid, mainPID, procExe)
-	if properties["Id"] != unit || !sameProcess ||
+	if properties["Id"] != unit || properties["DropInPaths"] != "" || !sameProcess ||
 		properties["FragmentPath"] != unitPath || properties["WorkingDirectory"] != dir ||
 		!strings.Contains(properties["ExecStart"], "path="+dir+"/start.sh ;") {
 		return errors.New("systemd 服务与当前节点进程不匹配")
@@ -167,14 +171,25 @@ func supervisedBy(pid int, mainPID, exe string) bool {
 	return err == nil && bytes.Equal(group, worker)
 }
 
-func (c *control) uninstall(m ctlMsg) {
+func (c *control) canUninstall() bool {
+	return c.enableUninstall && !blockSystemCommands() && trustedIdentitySource(c.panelURL())
+}
+
+func removeUninstallJob(dir string) error {
+	if err := os.Remove(filepath.Join(dir, "request.json")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.Remove(dir)
+}
+
+func (c *control) uninstall(m ctlMsg, ws *websocket.Conn, base string) {
 	if !validUninstallToken(m.Token) {
 		return
 	}
-	err := c.scheduleUninstall(m)
+	err := c.scheduleUninstall(m, ws, base)
 	if err != nil {
 		log.Printf("无法下发卸载: %v", err)
-		if reportErr := reportUninstall(c.panelURL(), m.Token, err, env.proxy); reportErr != nil {
+		if reportErr := reportUninstall(base, m.Token, err, env.proxy); reportErr != nil {
 			log.Printf("回报卸载失败: %v", reportErr)
 		}
 	}
@@ -188,7 +203,7 @@ func (c *control) uninstallInProgress() bool {
 	info, err := os.Lstat(c.uninstallRequest)
 	if err == nil {
 		// 启动期限和任务限时都过去后，一并删除没有来得及清理的任务文件。
-		if time.Since(info.ModTime()) < 7*time.Minute || os.RemoveAll(filepath.Dir(c.uninstallRequest)) != nil {
+		if time.Since(info.ModTime()) < 7*time.Minute || removeUninstallJob(filepath.Dir(c.uninstallRequest)) != nil {
 			return true
 		}
 	} else if !os.IsNotExist(err) {
@@ -198,13 +213,21 @@ func (c *control) uninstallInProgress() bool {
 	return false
 }
 
-func (c *control) scheduleUninstall(m ctlMsg) error {
+func (c *control) scheduleUninstall(m ctlMsg, ws *websocket.Conn, base string) error {
+	sameConnection := func() bool {
+		c.wmu.Lock()
+		defer c.wmu.Unlock()
+		return ws != nil && ws == c.ws && c.url == base
+	}
+	if !c.canUninstall() || !validUninstallToken(m.Token) {
+		return errors.New("本机未开放远程卸载或授权无效")
+	}
 	if !c.maintenance.TryLock() {
 		return errors.New("节点正在升级或安排卸载")
 	}
 	defer c.maintenance.Unlock()
-	if c.uninstallInProgress() {
-		return errors.New("节点正在卸载")
+	if c.service == nil || c.service.previous.Load() != nil || c.uninstallInProgress() || !c.canUninstall() || !sameConnection() {
+		return errors.New("节点维护中或控制连接已失效")
 	}
 	service, err := managedNodeService()
 	if err != nil {
@@ -213,9 +236,9 @@ func (c *control) scheduleUninstall(m ctlMsg) error {
 	if service != m.ServiceName {
 		return errors.New("实际服务名已变化，请刷新探针页")
 	}
-	job := uninstallJob{Service: service, PID: os.Getpid(), Panel: c.panelURL(), Token: m.Token, ECH: env.ech,
+	job := uninstallJob{Authorized: true, Service: service, PID: os.Getpid(), Panel: base, Token: m.Token, ECH: env.ech,
 		Deadline: time.Now().Add(time.Minute)}
-	req, err := http.NewRequest(http.MethodPost, c.panelURL()+"/api/v1/node/uninstall_result", nil)
+	req, err := http.NewRequest(http.MethodPost, base+"/api/v1/node/uninstall_result", nil)
 	if err != nil {
 		return err
 	}
@@ -232,20 +255,24 @@ func (c *control) scheduleUninstall(m ctlMsg) error {
 	requestPath := filepath.Join(dir, "request.json")
 	data, err := json.Marshal(&job)
 	if err != nil {
-		os.RemoveAll(dir)
+		removeUninstallJob(dir)
 		return err
 	}
 	if err := os.WriteFile(requestPath, data, 0600); err != nil {
-		os.RemoveAll(dir)
+		removeUninstallJob(dir)
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	// systemd 会在独立的服务里启动此程序，停掉节点服务时不会终止清理进程。
+	if !sameConnection() || !c.canUninstall() {
+		removeUninstallJob(dir)
+		return errors.New("卸载前控制连接或本机授权发生变化")
+	}
 	exe := "/opt/" + service + "/nodeclient"
-	out, err := exec.CommandContext(ctx, "systemd-run", "--quiet", "--collect",
+	err = exec.CommandContext(ctx, "systemd-run", "--quiet", "--collect",
 		"--unit="+filepath.Base(dir), "--property=Type=exec", "--property=RuntimeMaxSec=5min",
-		"--", exe, "--uninstall-worker", requestPath).CombinedOutput()
+		"--", exe, "--uninstall-worker", requestPath).Run()
 	if ctx.Err() != nil {
 		// 调度超时时无法判断 systemd 是否已经接手，由清理任务回报，避免再发一次。
 		c.uninstallRequest = requestPath
@@ -253,8 +280,8 @@ func (c *control) scheduleUninstall(m ctlMsg) error {
 		return nil
 	}
 	if err != nil {
-		os.RemoveAll(dir)
-		return fmt.Errorf("无法启动独立卸载任务: %w %s", err, strings.TrimSpace(string(out)))
+		removeUninstallJob(dir)
+		return fmt.Errorf("无法启动独立卸载任务: %w", err)
 	}
 	c.uninstallRequest = requestPath
 	return nil
@@ -275,13 +302,13 @@ func runUninstallWorker(path string) error {
 	if err := rootPath(path, false); err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer removeUninstallJob(dir)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	var job uninstallJob
-	if err := json.Unmarshal(data, &job); err != nil || !validUninstallToken(job.Token) {
+	if err := json.Unmarshal(data, &job); err != nil || !job.Authorized || !validUninstallToken(job.Token) {
 		return errors.New("卸载任务文件无效")
 	}
 	var proxy proxyFunc
@@ -292,7 +319,11 @@ func runUninstallWorker(path string) error {
 		}
 		proxy = http.ProxyURL(p)
 	}
+	env.proxy = proxy
 	var cleanupErr error
+	if !trustedIdentitySource(job.Panel) {
+		return errors.New("无法验证卸载回报地址")
+	}
 	if time.Now().After(job.Deadline) {
 		cleanupErr = errors.New("独立卸载任务没有及时启动")
 	} else {
@@ -336,10 +367,61 @@ func removeNodeInstallation(service string, pid int) error {
 	if _, err := systemctlRun(15*time.Second, "daemon-reload"); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := rootPath(dir, true); err != nil {
 		return err
 	}
-	if err := os.Remove("/opt/" + service + ".uninstall.sh"); err != nil && !os.IsNotExist(err) {
+	if err := removeManagedFiles(dir); err != nil {
+		return err
+	}
+	// 安装器创建的入口只有一条固定命令。未经识别的同名脚本留给本机管理员。
+	wrapper := dir + ".uninstall.sh"
+	if rootPath(wrapper, false) == nil {
+		if data, err := os.ReadFile(wrapper); err == nil && string(data) == "#!/bin/bash\nexec /bin/bash "+dir+"/manage.sh uninstall\n" {
+			return os.Remove(wrapper)
+		}
+	}
+	return nil
+}
+
+// 与安装器 node_uninstall 的清单保持一致。仅解绑受管理的普通文件，永不递归
+// 删除安装目录、符号链接指向的内容、用户的自定义配置及备份。
+var managedNodeFiles = []string{"nodeclient", "start.sh", "env.sh", "panel.url", "node_id", "node_id.panel", "node_id.fallback", "node_id.recovery", "node_id.traffic", "manage.sh"}
+
+func removeManagedFiles(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range managedNodeFiles {
+		info, err := root.Lstat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if name == "manage.sh" {
+			file, err := root.Open(name)
+			if err != nil {
+				return err
+			}
+			const header = "#!/bin/bash\n# fwdpanel node manager\n"
+			var data [len(header)]byte
+			_, err = io.ReadFull(file, data[:])
+			file.Close()
+			if err != nil || string(data[:]) != header {
+				continue
+			}
+		}
+		if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 		return err
 	}
 	return nil
@@ -348,8 +430,7 @@ func removeNodeInstallation(service string, pid int) error {
 func reportUninstall(panel, token string, cleanupErr error, proxy proxyFunc) error {
 	msg := ""
 	if cleanupErr != nil {
-		runes := []rune(cleanupErr.Error())
-		msg = string(runes[:min(len(runes), 500)])
+		msg = "节点未能完成卸载，请在本机检查授权、服务状态和安装目录"
 	}
 	data, err := json.Marshal(struct {
 		OK    bool   `json:"ok"`
@@ -375,7 +456,7 @@ func reportUninstall(panel, token string, cleanupErr error, proxy proxyFunc) err
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		res, requestErr := client.Do(req)
-		lastErr = requestErr
+		lastErr = errors.New("卸载回报网络异常")
 		if requestErr == nil {
 			res.Body.Close()
 			if res.StatusCode == 200 {

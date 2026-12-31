@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
@@ -28,13 +29,37 @@ func validTLSPin(pin string) bool {
 
 // 同时撤销原有凭据和用它登记的节点公钥。保留节点 ID 及其权重等配置。
 func resetGroupCredentials(g *DeviceGroup) error {
-	g.Token, g.TunnelKey = randHex(20), randHex(24)
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(g).Select("Token", "TunnelKey").Updates(g).Error; err != nil {
-			return err
-		}
-		return tx.Model(&Node{}).Where("group_id = ?", g.ID).UpdateColumn("tls_spki", "").Error
-	})
+	return db.Transaction(func(tx *gorm.DB) error { return rotateGroupCredentials(tx, g) })
+}
+
+func resetSessionCredentials(c *gin.Context, g *DeviceGroup) error {
+	return sessionTransaction(c, func(tx *gorm.DB) error { return rotateGroupCredentials(tx, g) })
+}
+
+func rotateGroupCredentials(tx *gorm.DB, g *DeviceGroup) error {
+	nextToken, nextKey := randHex(20), randHex(24)
+	result := tx.Model(&DeviceGroup{}).Where("id=? AND COALESCE(owner_id,0)=? AND token=?", g.ID, g.OwnerID, g.Token).
+		Updates(map[string]any{"token": nextToken, "tunnel_key": nextKey})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	// 旧卸载回执不能删除已用新凭据重新登记的节点。
+	nodes := tx.Model(&Node{}).Select("id").Where("group_id=?", g.ID)
+	if err := tx.Model(&NodeUninstall{}).Where("node_id IN (?) AND state=?", nodes, "pending").
+		Updates(map[string]any{"state": "cancelled", "message": "设备组已重置密钥，旧任务回报已失效"}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("group_id=?", g.ID).Delete(&NodeRegistration{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&Node{}).Where("group_id = ?", g.ID).UpdateColumn("tls_spki", "").Error; err != nil {
+		return err
+	}
+	g.Token, g.TunnelKey = nextToken, nextKey
+	return nil
 }
 
 // 仅从通过权限、配额和规则检查的实际路径收集相邻节点组。动态选路仍按原有

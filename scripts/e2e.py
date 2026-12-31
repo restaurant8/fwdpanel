@@ -39,7 +39,7 @@ PANEL = "http://%s:8080" % HA
 def sh(host, cmd, check=True, timeout=180):
     p = subprocess.run(SSH + ["root@" + host, cmd], capture_output=True, text=True, timeout=timeout)
     if check and p.returncode != 0:
-        raise RuntimeError("ssh %s 失败: %s\n%s" % (host, cmd[:80], p.stderr.strip()[-400:]))
+        raise RuntimeError("远程操作失败，退出码 %d" % p.returncode)
     return p.stdout
 
 
@@ -172,6 +172,8 @@ G = {}  # 名称 -> 设备组
 NODES = []  # (主机, 服务名)
 RULES = []
 USERS = []
+TARGETS = []
+GROUP_IDS = set()
 next_port = [31000]
 
 
@@ -179,6 +181,7 @@ def mkgroup(key, typ, **kw):
     body = {"name": "e2e-" + key, "type": typ, "ratio": 1}
     body.update(kw)
     G[key] = api("POST", "/admin/groups", body)
+    GROUP_IDS.add(G[key]["id"])
     return G[key]
 
 
@@ -188,8 +191,8 @@ def setcfg(key, cfg):
 
 def install(host, svc, group, extra="", env=""):
     panel = "http://127.0.0.1:8080" if host == HA else PANEL  # A 上的节点故意用回环地址对接
-    sh(host, "curl -fsS -o /tmp/e2e-install.sh %s/download/install.sh && %s S=%s bash /tmp/e2e-install.sh -panel %s -token %s -name %s %s >/dev/null 2>&1"
-       % (PANEL, env, svc, panel, G[group]["token"], svc, extra))
+    sh(host, "test ! -e /opt/%s && test ! -e /opt/%s.uninstall.sh && curl -fsS -o /opt/e2e/install.sh %s/download/install.sh && %s S=%s bash /opt/e2e/install.sh -panel %s -token %s -name %s %s >/dev/null 2>&1"
+       % (svc, svc, PANEL, env, svc, panel, G[group]["token"], svc, extra))
     NODES.append((host, svc))
 
 
@@ -648,11 +651,14 @@ def setup():
     pw = os.environ.get("E2E_ADMIN_PASSWORD") or sh(HA, "cat /opt/fwdpanel/data/admin-password.txt").strip()
     ADMIN = api("POST", "/auth/login", {"username": "admin", "password": pw}, token="-")["token"]
     print("面板 %s，节点端 %s" % (api("GET", "/site")["version"], api("GET", "/site")["node_version"]))
-    cleanup(quiet=True)  # 上一次中途退出留下的东西
+    # 不自动接管或清空曾经存在的资源，避免前缀相同的正常业务被清理。
+    if any(g["name"].startswith("e2e-") for g in api("GET", "/admin/groups")):
+        raise RuntimeError("已有测试设备组，请先核对隔离环境")
     target = open(os.path.join(ROOT, "scripts/e2e_target.py")).read()
     for host, name in ((HA, "A"), (HB, "B")):
-        subprocess.run(SSH + ["root@" + host, "mkdir -p /opt/e2e && cat > /opt/e2e/target.py"], input=target, text=True, check=True)
+        subprocess.run(SSH + ["root@" + host, "mkdir -m 700 /opt/e2e && cat > /opt/e2e/target.py"], input=target, text=True, check=True)
         sh(host, "systemd-run --quiet --unit e2e-target --collect python3 /opt/e2e/target.py %s" % name)
+        TARGETS.append(host)
     mkgroup("inA", "in", direct_policy=1)
     mkgroup("inB", "in", direct_policy=1)
     mkgroup("outA", "out", tunnel_proto="tls_simple")
@@ -665,7 +671,7 @@ def setup():
     install(HA, "e2e-out-a", "outA", env="TERMINAL=0")
     install(HA, "e2e-out-aws", "outAws")
     install(HA, "e2e-mix-a", "outMix")
-    install(HB, "e2e-in-b", "inB", "-rev-port 23999")  # 在线终端由安装脚本默认开启
+    install(HB, "e2e-in-b", "inB", "-rev-port 23999", env="TERMINAL=1")
     install(HB, "e2e-out-b", "outB")
     install(HB, "e2e-out-bfo", "outBfo")
     install(HB, "e2e-mix-b", "outMix")
@@ -682,15 +688,22 @@ def cleanup(quiet=False):
         except Exception as e:
             if not quiet:
                 print("  清理时出错（忽略）:", str(e)[:120])
-    for r in api("GET", "/rules?all=1"):
-        if r["name"].startswith("e2e-"):
-            quietly(api, "DELETE", "/rules/%d" % r["id"])
-    for u in api("GET", "/admin/users"):
-        if u["username"].startswith("e2euser"):
-            quietly(api, "DELETE", "/admin/users/%d" % u["id"])
-    for host in (HA, HB):
-        quietly(sh, host, "systemctl stop e2e-target 2>/dev/null; for f in /opt/e2e-*.uninstall.sh; do [ -f \"$f\" ] && bash \"$f\" >/dev/null; done; rm -rf /opt/e2e /tmp/e2e-install.sh; true")
-    groups = [g for g in api("GET", "/admin/groups") if g["name"].startswith("e2e-")]
+    for rule in RULES:
+        quietly(api, "DELETE", "/rules/%d" % rule["id"])
+    for uid in USERS:
+        quietly(api, "DELETE", "/admin/users/%d" % uid)
+    for host, svc in NODES:
+        if svc not in {"e2e-in-a", "e2e-out-a", "e2e-out-aws", "e2e-mix-a",
+                       "e2e-in-b", "e2e-out-b", "e2e-out-bfo", "e2e-mix-b"}:
+            continue
+        quietly(sh, host, f"""name={svc}
+f="/opt/$name.uninstall.sh"
+test -f "$f" && test ! -L "$f" || exit 1
+printf '1\\n%s\\n' "$name" | bash "$f" >/dev/null || exit 1
+test ! -e "$f" && ! systemctl is-active --quiet "$name" """)
+    for host in TARGETS:
+        quietly(sh, host, "systemctl stop e2e-target && rm -f /opt/e2e/target.py /opt/e2e/install.sh && rmdir /opt/e2e")
+    groups = [g for g in api("GET", "/admin/groups") if g["id"] in GROUP_IDS]
     ids = {g["id"] for g in groups}
     for n in api("GET", "/admin/nodes"):
         if n["group_id"] in ids:

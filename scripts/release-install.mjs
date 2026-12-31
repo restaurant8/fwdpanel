@@ -34,5 +34,5 @@ trap 'rm -rf -- "$d"' EXIT
 ) || { echo "安装脚本下载失败，请检查网络或改用离线包"; exit 1; }
 (cd "$d" && echo '${digest('install.sh')}  install.sh' | sha256sum -c -) || { echo "安装脚本校验失败"; exit 1; }
 export INSTALL_PROXY
-REPO='${repo}' VERSION='${version}' bash "$d/install.sh"
+REPO='${repo}' VERSION='${version}' bash "$d/install.sh" "$@"
 )`)

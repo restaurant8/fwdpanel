@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -22,18 +23,22 @@ import (
 //	HEALTH_CHECK=0         关闭对出口的主动健康检查
 //	NO_PUBLIC_IP=1         跳过公网 IP 探测（内网、测试环境）
 //	UUID=xxx               指定节点 ID（同一台机器多开时每个实例用不同的值）
+//	NYA_TRUSTED_PROXIES=ip[,cidr]    只采信这些直接上游的 Proxy Protocol 来源，默认仅回环
+//	NYA_REQUIRE_NONCE=1    已完成整组升级后，拒绝旧版明文握手
 //	NYA_PROXY=url          显式指定面板通信代理，优先于标准 HTTP(S)_PROXY 与 NO_PROXY
 var env struct {
-	ech         string
-	disableExec bool
-	bindInbound []string
-	bind4       net.IP
-	bind6       net.IP
-	fwmark      int
-	countIfaces []string
-	healthCheck bool
-	uuid        string
-	proxy       proxyFunc
+	ech            string
+	disableExec    bool
+	bindInbound    []string
+	bind4          net.IP
+	bind6          net.IP
+	fwmark         int
+	countIfaces    []string
+	healthCheck    bool
+	uuid           string
+	trustedProxies []netip.Prefix
+	requireNonce   bool
+	proxy          proxyFunc
 }
 
 // 回环演示可显式启用本进程重启，但不能顺带开放终端、升级或系统服务卸载。
@@ -62,6 +67,21 @@ func loadEnv() error {
 	env.healthCheck = os.Getenv("HEALTH_CHECK") != "0"
 	env.uuid = strings.TrimSpace(os.Getenv("UUID"))
 	var err error
+
+	env.trustedProxies = nil
+	for _, item := range splitList(os.Getenv("NYA_TRUSTED_PROXIES")) {
+		prefix, err := netip.ParsePrefix(item)
+		if err != nil {
+			addr, err := netip.ParseAddr(item)
+			if err != nil || addr.Zone() != "" {
+				return errors.New("NYA_TRUSTED_PROXIES 只能包含 IP 或 CIDR")
+			}
+			addr = addr.Unmap()
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		env.trustedProxies = append(env.trustedProxies, prefix.Masked())
+	}
+	env.requireNonce = os.Getenv("NYA_REQUIRE_NONCE") == "1"
 	env.proxy, err = panelProxyFromEnv()
 	return err
 }
@@ -74,8 +94,40 @@ func dialOut(network, addr string, timeout time.Duration) (net.Conn, error) {
 }
 
 func dialOutContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialDestination(ctx, network, addr, false)
+}
+
+// 仅对受限规则的业务目标生效。用同一次解析的地址拨号，避免二次解析绕开检查。
+// 入口与出口的控制连接、出口地址和反向隧道不受此策略影响。
+func dialRuleTarget(ctx context.Context, network, addr string, publicOnly bool) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	return dialDestination(ctx, network, addr, publicOnly)
+}
+func publicAddress(ip net.IP) bool {
+	a, ok := netip.AddrFromSlice(ip)
+	a = a.Unmap()
+	if !ok || !a.IsGlobalUnicast() || a.IsPrivate() {
+		return false
+	}
+	for _, p := range reservedRanges {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
+}
+
+var reservedRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("::/96"), netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("fec0::/10"),
+}
+
+func dialDestination(ctx context.Context, network, addr string, publicOnly bool) (net.Conn, error) {
 	d := net.Dialer{Control: markControl(env.fwmark)}
-	if env.bind4 == nil && env.bind6 == nil {
+	if !publicOnly && env.bind4 == nil && env.bind6 == nil {
 		return d.DialContext(ctx, network, addr)
 	}
 	// 需要按地址族选择本机 IP，所以先自己解析域名
@@ -97,6 +149,10 @@ func dialOutContext(ctx context.Context, network, addr string) (net.Conn, error)
 	}
 	lastErr := errors.New("域名没有解析出地址")
 	for _, ip := range ips {
+		if publicOnly && !publicAddress(ip) {
+			lastErr = errors.New("受限规则禁止访问非公网地址")
+			continue
+		}
 		local := env.bind6
 		if ip.To4() != nil {
 			local = env.bind4

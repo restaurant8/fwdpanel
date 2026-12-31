@@ -31,8 +31,8 @@ export default function AdminPush() {
   }, [])
   const save = async () => {
     try {
-      const r = await api<{ msg: string }>('PUT', '/admin/push', v)
-      message.success(r.msg)
+      await kv.save(v)
+      message.success('推送设置已保存，启用的 Webhook 密钥已更新')
     } catch (e) {
       message.error(errMsg(e))
     }
@@ -43,6 +43,7 @@ export default function AdminPush() {
 
   return (
     <>
+      {kv.error && <Alert type="error" message={kv.error} />}
       <Card title={<Space>Telegram Bot 推送通道 {q('用 Telegram 机器人向管理员和用户推送通知。')}</Space>}>
         <SettingRow name="启用 Telegram Bot"><Switch style={{ marginLeft: 28 }} checked={v.tg_enabled} onChange={(x) => set({ tg_enabled: x })} /></SettingRow>
         <SettingRow name="Bot Token"><Input.Password visibilityToggle={false} value={v.bot_token} onChange={(e) => set({ bot_token: e.target.value })} /></SettingRow>
@@ -52,7 +53,7 @@ export default function AdminPush() {
             <Button onClick={() => set({ webhook: `${window.location.origin}/api/v1/guest/telegram/webhook` })}>自动填充</Button>
           </Space.Compact>
         </SettingRow>
-        <div style={{ textAlign: 'right' }}><Button type="primary" onClick={save}>保存通道配置</Button></div>
+        <div style={{ textAlign: 'right' }}><Button type="primary" loading={kv.saving} disabled={!kv.loaded} onClick={save}>保存通道配置</Button></div>
       </Card>
 
       <Card title={<Space>设备离线通知 {q('节点设备离线时推送通知。')}</Space>}>
@@ -81,7 +82,7 @@ export default function AdminPush() {
             ]}
           />
         </Card>
-        <div style={{ textAlign: 'right' }}><Button type="primary" onClick={save}>保存离线通知配置</Button></div>
+        <div style={{ textAlign: 'right' }}><Button type="primary" loading={kv.saving} disabled={!kv.loaded} onClick={save}>保存离线通知配置</Button></div>
       </Card>
     </>
   )

@@ -10,7 +10,7 @@ const noPersonalWord = "禁止单端"
 
 func parseIDs(s string) []uint {
 	out := []uint{}
-	for _, p := range strings.Split(s, ",") {
+	for _, p := range strings.Split(strings.ReplaceAll(s, "，", ","), ",") {
 		if n, err := strconv.ParseUint(strings.TrimSpace(p), 10, 32); err == nil && n > 0 {
 			out = append(out, uint(n))
 		}
@@ -36,7 +36,7 @@ func groupAllowsUser(g *DeviceGroup, u *User) bool {
 	}
 	ids := parseIDs(g.AllowGroups)
 	if len(ids) == 0 {
-		return true
+		return strings.TrimSpace(g.AllowGroups) == ""
 	}
 	for _, id := range ids {
 		if id == u.GroupID {
@@ -90,16 +90,25 @@ func (o outLimit) allows(outID uint) bool {
 // checkRulePerm 检查用户是否有权使用此入口与出口。out 为空表示入口直出。
 // 创建规则和每次向节点下发规则时都会检查，所以管理员收紧权限后旧规则也会停用。
 func checkRulePerm(u *User, in, out *DeviceGroup) error {
-	if !groupAllowsUser(in, u) {
-		return fmt.Errorf("无权使用入口设备组「%s」", in.Name)
+	if in == nil || in.Type != GroupIn || in.OwnerID != 0 {
+		return fmt.Errorf("入口设备组无效")
 	}
-	lim, _ := parseOutLimit(in.OutLimit)
+	if !groupAllowsUser(in, u) {
+		return fmt.Errorf("无权使用此入口设备组")
+	}
+	lim, err := parseOutLimit(in.OutLimit)
+	if err != nil {
+		return fmt.Errorf("入口出口限制无效")
+	}
 	if out == nil {
 		// 直接转发策略：0 禁止，1 可选，2 强制
 		if in.DirectPolicy == 0 || (!in.SplitOutPolicy && lim.NoPersonal) {
 			return fmt.Errorf("入口「%s」禁止直接转发，请选择出口", in.Name)
 		}
 		return nil
+	}
+	if !groupAllowsUser(out, u) {
+		return fmt.Errorf("无权使用此出口设备组")
 	}
 	if in.DirectPolicy == 2 {
 		return fmt.Errorf("入口「%s」只允许直接转发，不能选择出口", in.Name)
@@ -113,9 +122,6 @@ func checkRulePerm(u *User, in, out *DeviceGroup) error {
 	}
 	if ids := parseIDs(out.InLimit); len(ids) > 0 && !containsID(ids, in.ID) {
 		return fmt.Errorf("出口「%s」不允许入口「%s」使用", out.Name, in.Name)
-	}
-	if !groupAllowsUser(out, u) {
-		return fmt.Errorf("无权使用出口设备组「%s」", out.Name)
 	}
 	return nil
 }
@@ -133,13 +139,13 @@ func outPath(first *DeviceGroup, load func(uint) *DeviceGroup) []*DeviceGroup {
 		return []*DeviceGroup{first}
 	}
 	ids := parseIDs(first.Hops)
-	if first.Type != GroupChain || len(ids) == 0 || len(ids) > maxChainHops {
+	if first.Type != GroupChain || first.OwnerID != 0 || len(ids) == 0 || len(ids) > maxChainHops || len(ids) != len(strings.Split(strings.ReplaceAll(first.Hops, "，", ","), ",")) {
 		return nil
 	}
 	path := make([]*DeviceGroup, 0, len(ids))
-	for _, id := range ids {
+	for pos, id := range ids {
 		g := load(id)
-		if g == nil || g.Type != GroupOut {
+		if g == nil || g.Type != GroupOut || g.OwnerID != 0 || containsID(ids[:pos], id) {
 			return nil
 		}
 		path = append(path, g)
@@ -218,4 +224,29 @@ func containsID(ids []uint, id uint) bool {
 		}
 	}
 	return false
+}
+
+// 入口的出口 ID 白名单指向用户选择的逻辑出口。链内各站点跳仍需允许该用户组及入口。
+// 个人出口不允许充当共享链的一跳（包含历史数据和管理员代编辑）。
+func checkRulePath(owner *User, in, out *DeviceGroup, path []*DeviceGroup) error {
+	if err := checkRulePerm(owner, in, out); err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	if len(path) == 0 {
+		return fmt.Errorf("出口路径不可用")
+	}
+	if out.Type == GroupChain {
+		for _, hop := range path {
+			if hop.OwnerID != 0 || !groupAllowsUser(hop, owner) {
+				return fmt.Errorf("无权使用该链式出口")
+			}
+			if ids := parseIDs(hop.InLimit); len(ids) > 0 && !containsID(ids, in.ID) {
+				return fmt.Errorf("该入口无权使用此链式出口")
+			}
+		}
+	}
+	return nil
 }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useVisibleInterval } from './admin/useVisibleInterval'
 import { App as AntApp, Button, Checkbox, Input, InputNumber, Modal, Popconfirm, Tooltip, Typography } from 'antd'
 import {
   ApiOutlined, ArrowUpOutlined, CheckCircleOutlined, ControlOutlined, DeleteOutlined, EditOutlined, CodeOutlined, DownloadOutlined, HomeOutlined, InfoCircleOutlined, MinusCircleOutlined, StopOutlined, UploadOutlined,
@@ -6,7 +7,7 @@ import {
 } from '@ant-design/icons'
 import { api, NodeStatus, StatusGroup, StatusNode } from '../api'
 import { useAuth } from '../App'
-import { errMsg, fmtBytes, fmtDuration, fmtRate } from '../util'
+import { copyText, errMsg, fmtBytes, fmtDuration, fmtRate } from '../util'
 import TerminalModal from '../components/TerminalModal'
 import { historyLink } from './admin/historyMetrics'
 
@@ -50,12 +51,24 @@ export default function Status() {
       (e) => message.error(String(e.message || e)),
     )
 
-  const load = useCallback(() => api<StatusGroup[]>('GET', '/status').then(setGroups).catch(() => {}), [])
-  useEffect(() => {
-    load()
-    const t = setInterval(load, 3000)
-    return () => clearInterval(t)
-  }, [load])
+  const loading = useRef(false)
+  const load = useCallback(async () => {
+    if (loading.current) return
+    loading.current = true
+    const ctl = new AbortController()
+    const timer = window.setTimeout(() => ctl.abort(), 12000)
+    try { setGroups(await api<StatusGroup[]>('GET', '/status', undefined, ctl.signal)) }
+    catch { /* 控制面暂时不可用时保留上一次状态 */ }
+    finally { clearTimeout(timer); loading.current = false }
+  }, [])
+  useEffect(() => { void load() }, [load])
+  useVisibleInterval(load, 3000)
+
+  const confirmTerminal = (node: StatusNode) => modal.confirm({
+    title: `打开「${node.name}」的在线终端？`,
+    content: '命令将以节点服务的系统权限执行，通常为 root。请先核对节点身份，使用后关闭窗口。',
+    okText: '确认打开', cancelText: '取消', onOk: () => setTerm(node),
+  })
 
   const saveCapacity = async () => {
     if (!capacityOf || !validCapacity || savingCapacity) return
@@ -75,8 +88,8 @@ export default function Status() {
   const confirmDelete = (node: StatusNode) => {
     let all = false
     modal.confirm({
-      title: `删除离线节点「${node.name}」？`,
-      content: <Checkbox onChange={(e) => { all = e.target.checked }}>同时删除所有离线节点</Checkbox>,
+      title: `清理离线节点「${node.name}」的探针记录？`,
+      content: <Checkbox onChange={(e) => { all = e.target.checked }}>同时清理所有离线节点。保留登记授权，节点恢复后可再次上线。</Checkbox>,
       okText: '删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -100,7 +113,7 @@ export default function Status() {
           <div>服务器 IP　{node.server_ip}</div>
           <div>节点名称　{node.name}</div>
           <div>服务名　{node.service_name}</div>
-          <p style={{ margin: '12px 0 0' }}>确认后会停止此服务并删除它的程序和配置。节点确认清理成功后，面板会移除探针记录。</p>
+          <p style={{ margin: '12px 0 0' }}>确认后将中断该节点全部转发，删除受管理的程序、启动配置和节点身份记录。自建文件会保留。节点确认成功后，面板将撤销登记。此操作无法撤销。</p>
         </div>
       ),
       okText: '确认卸载',
@@ -141,7 +154,7 @@ export default function Status() {
           <ApiOutlined style={{ fontSize: 18, marginRight: 10 }} />API
         </span>
         {user.admin && (
-          <span style={{ cursor: 'pointer' }} onClick={() => { setDetail(null); setAsUser(!asUser) }}>
+          <span style={{ cursor: 'pointer' }} onClick={() => { setDetail(null); setTerm(null); setApiKey(null); setAsUser(!asUser) }}>
             <UserOutlined style={{ fontSize: 18, marginRight: 10 }} />切换视角（当前: {asUser ? '用户' : '管理员'}）
           </span>
         )}
@@ -185,7 +198,7 @@ export default function Status() {
                           </td>
                           <td style={td}>
                             <span className="probe-node-name" tabIndex={0} title={n.name}>{n.name}</span>
-                            {n.note && <div className="probe-node-note">{n.note}</div>}
+                            {admin && n.note && <div className="probe-node-note">{n.note}</div>}
                           </td>
                           {admin && <td style={td}>{n.ip}{n.ip6 && <><br />{n.ip6}</>}</td>}
                           {admin && <td style={td}>
@@ -238,9 +251,9 @@ export default function Status() {
                                   setNote(n.note)
                                   setNoteOf(n)
                                 })}
-                                {n.terminal && iconBtn('在线终端', <CodeOutlined />, () => setTerm(n))}
-                                {iconBtn('详情', <InfoCircleOutlined />, () => setDetail(detailId === n.id ? null : n.id))}
-                                {(n.uninstalling || (n.online && n.service_name && n.server_ip)) && (
+                                {n.terminal && iconBtn('在线终端', <CodeOutlined />, () => confirmTerminal(n))}
+                                {iconBtn('详情与本机授权', <InfoCircleOutlined />, () => setDetail(detailId === n.id ? null : n.id))}
+                                {(n.uninstalling || (n.online && n.uninstall_enabled && n.service_name && n.server_ip)) && (
                                   <Tooltip title={n.uninstalling ? '卸载中，等待节点回报' : '卸载节点端'}>
                                     <Button className="probe-delete-button" size="small" danger icon={<StopOutlined />} loading={n.uninstalling} aria-label="卸载节点端" onClick={() => confirmUninstall(n)}>卸载</Button>
                                   </Tooltip>
@@ -264,6 +277,15 @@ export default function Status() {
               </div>
               {detail && (
                 <div style={{ background: 'var(--probe-chip)', borderRadius: 8, padding: 12, marginTop: 8 }}>
+                  <section style={{ marginBottom: 12 }}>
+                    <b>节点远程管理</b>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px', margin: '8px 0' }}>
+                      {([['远程重启', detail.restart_enabled], ['滚动升级', detail.upgrade_enabled], ['在线终端', detail.terminal], ['远程卸载', detail.uninstall_enabled]] as const)
+                        .map(([name, allowed]) => <span key={name}>{name}　{!detail.online ? '离线' : allowed ? '已授权' : '未授权或不可用'}</span>)}
+                    </div>
+                    <p>{detail.online && detail.upgrade_enabled ? detail.hot_block || '可发起升级预检，是否支持热交接以节点最新检查为准。' : '需要节点在线、拥有本机授权并使用可信通信地址。'}</p>
+                    在节点服务器上运行 <code>fwd</code>，选择该服务的「配置与高级操作」，分别允许或禁止上述功能。旧节点未上报的能力视为不可用。
+                  </section>
                   {detail.ports && (
                     <div style={{ display: 'flex', gap: '6px 18px', flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
                       <b>对外端口</b>
@@ -311,19 +333,19 @@ export default function Status() {
       >
         <Input maxLength={80} showCount value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：洛杉矶 CN2 / 备用机" />
         <p style={{ color: '#79747e', margin: '10px 0 0' }}>
-          同一个设备组里有多台机器时用来区分。备注显示在探针页的节点名称下面，能看到这个节点的用户都能看到，探针 API 也会返回。留空即清除。
+          备注用于区分节点。仅管理员可见，包括使用管理员密钥访问的探针 API。留空即清除。
         </p>
       </Modal>
       <Modal title="探针 API" open={apiKey !== null} footer={null} width={680} onCancel={() => setApiKey(null)}>
         <p style={{ color: '#79747e' }}>
           给监控脚本、机器人等外部程序用的接口。这是你个人的密钥：用它能读到的内容和你在本页看到的一样{user.admin ? '，管理员的密钥还可以设置出口权重、升级节点' : ''}。
-          密钥只能访问这几个接口，不能用来登录。
+          密钥只能访问探针接口。请勿分享或粘贴到日志，重置密码后需重新生成。
         </p>
         {apiKey ? (
           <>
             <Input.Password readOnly value={apiKey} addonBefore="密钥" />
             <div style={{ margin: '12px 0', display: 'flex', gap: 10 }}>
-              <Button onClick={() => navigator.clipboard.writeText(apiKey).then(() => message.success('已复制'))}>复制密钥</Button>
+              <Button onClick={() => copyText(apiKey).then(() => message.success('已复制密钥，请尽快清理剪贴板'), () => message.error('复制失败，请检查浏览器权限'))}>复制密钥</Button>
               <Popconfirm title="重置后旧密钥立即失效，确定吗？" onConfirm={() => keyAction('POST', '/user/probe_api/reset', '已生成新密钥')}>
                 <Button>重置密钥</Button>
               </Popconfirm>
@@ -331,7 +353,7 @@ export default function Status() {
                 <Button danger>停用</Button>
               </Popconfirm>
             </div>
-            <pre style={{ background: '#f3edf7', borderRadius: 8, padding: 12, fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+            <pre style={{ background: 'var(--probe-chip)', color: 'inherit', borderRadius: 8, padding: 12, fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
 {`# 你能看到的设备组和节点（速率、连接数、权重、CPU、内存等）
 curl -H "X-API-Key: 密钥" ${location.origin}/api/v1/open/status
 

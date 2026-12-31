@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { App as AntApp, Button, Card, Input, InputNumber, Modal, Select, Space, Table } from 'antd'
+import { Alert, App as AntApp, Button, Card, Input, InputNumber, Modal, Select, Space, Table } from 'antd'
 import { DeleteOutlined, FileAddOutlined } from '@ant-design/icons'
 import { Plan, useKV } from '../../api'
 import { errMsg } from '../../util'
@@ -7,7 +7,6 @@ import { Field } from '../../components/ui'
 
 interface Code { id: number; code: string; plan_id: number; discount: number; remain: number }
 
-// 兑换码只保存，兑换没有接入实际业务。
 export default function AdminRedeem() {
   const { message } = AntApp.useApp()
   const kv = useKV<Code[]>('redeem', [])
@@ -20,6 +19,7 @@ export default function AdminRedeem() {
       await kv.save(codes)
     } catch (e) {
       message.error(errMsg(e))
+      throw e
     }
   }
   const add = () => {
@@ -29,16 +29,17 @@ export default function AdminRedeem() {
     if (!lines.length) return message.error('请填写兑换代码')
     let next = Math.max(0, ...kv.value.map((c) => c.id)) + 1
     const added = lines.map((code) => ({ id: next++, code, plan_id: d.plan_id!, discount: d.discount ?? 100, remain: d.remain ?? 1 }))
-    persist([...added.reverse(), ...kv.value]).then(() => setD(null))
+    persist([...added.reverse(), ...kv.value]).then(() => setD(null), () => {})
   }
   const num = (k: 'id' | 'discount' | 'remain' | 'plan_id') => (a: Code, b: Code) => a[k] - b[k]
   return (
     <Card title="兑换码管理">
       <Space size={14} style={{ marginBottom: 14 }}>
-        <Button icon={<FileAddOutlined />} onClick={() => setD({ discount: null, remain: null, codes: '' })}>批量添加兑换码</Button>
+        {kv.error && <Alert type="error" message={kv.error} />}
+        <Button disabled={!kv.loaded || kv.saving} icon={<FileAddOutlined />} onClick={() => setD({ discount: null, remain: null, codes: '' })}>批量添加兑换码</Button>
         <Button icon={<DeleteOutlined />} onClick={() => {
           if (!selected.length) return message.info('请先勾选兑换码')
-          persist(kv.value.filter((c) => !selected.includes(c.id))).then(() => setSelected([]))
+          persist(kv.value.filter((c) => !selected.includes(c.id))).then(() => setSelected([]), () => {})
         }}>删除选中</Button>
       </Space>
       <Table
@@ -52,7 +53,7 @@ export default function AdminRedeem() {
           { title: '剩余次数', dataIndex: 'remain', sorter: num('remain') },
         ]}
       />
-      <Modal title="批量添加兑换码" open={!!d} onOk={add} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
+      <Modal title="批量添加兑换码" open={!!d} confirmLoading={kv.saving} onOk={add} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
         {d && (
           <>
             <Field label="套餐"><Select style={{ width: '100%' }} value={d.plan_id} onChange={(v) => setD({ ...d, plan_id: v })} options={plans.value.map((p) => ({ value: p.id, label: `${p.name} (#${p.id})` }))} /></Field>

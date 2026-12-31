@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../api'
 import { errMsg } from '../../util'
 import type { RouteSnapshot } from './routeMetrics'
+import { usePerformanceMode } from './usePerformanceMode'
+import { useVisibleInterval } from './useVisibleInterval'
 
 export function useRouteSnapshot() {
+  const { intervals } = usePerformanceMode()
   const [snapshot, setSnapshot] = useState<RouteSnapshot>()
   const [auto, setAuto] = useState(true)
   const [loading, setLoading] = useState(false)
@@ -38,30 +41,19 @@ export function useRouteSnapshot() {
   }, [])
 
   useEffect(() => {
-    void refresh()
+    if (!document.hidden) void refresh()
     return () => {
       request.current?.abort()
       request.current = undefined
     }
   }, [refresh])
 
-  useEffect(() => {
-    if (!auto) return
-    const visibleRefresh = () => { if (!document.hidden) void refresh() }
-    const timer = setInterval(visibleRefresh, 5000)
-    document.addEventListener('visibilitychange', visibleRefresh)
-    return () => {
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', visibleRefresh)
-    }
-  }, [auto, refresh])
-
-  useEffect(() => {
-    if (!snapshot) return
-    // 使用面板时间为基准，浏览器与服务器时区或时钟不同也能显示重试倒计时。
-    const timer = setInterval(() => setNow(snapshot.now + Math.max(0, Math.floor((Date.now() - received.current) / 1000))), 1000)
-    return () => clearInterval(timer)
+  useVisibleInterval(refresh, auto ? intervals.routes : 0)
+  // 按面板时间计算重试倒计时，重新显示时补上隐藏期间经过的时间。
+  const tick = useCallback(() => {
+    if (snapshot) setNow(snapshot.now + Math.max(0, Math.floor((Date.now() - received.current) / 1000)))
   }, [snapshot])
+  useVisibleInterval(tick, snapshot ? 1000 : 0)
 
-  return { snapshot, now, error, loading, auto, setAuto, refresh }
+  return { snapshot, now, error, loading, auto, setAuto, refresh, interval: intervals.routes }
 }

@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 )
 
 var allModels = []any{&User{}, &UserGroup{}, &DeviceGroup{}, &Node{}, &Rule{}, &RuleGroup{}, &KV{},
-	&GroupTrafficDaily{}, &Session{}, &TrafficDaily{}, &TrafficReceipt{}, &Order{}, &NodeUninstall{}, &HistoryStream{}, &HistoryPoint{}, &Incident{}, &ScheduleDecision{}, &OperationState{}, &OperationEvent{}, &QualityReport{}, &ServicePolicy{}, &ServiceJob{}, &RolloutPlan{}, &RolloutItem{}}
+	&GroupTrafficDaily{}, &Session{}, &TrafficDaily{}, &TrafficReceipt{}, &TrafficArchive{}, &NodeRegistration{}, &Order{}, &NodeUninstall{}, &HistoryStream{}, &HistoryPoint{}, &Incident{}, &ScheduleDecision{}, &OperationState{}, &OperationEvent{}, &QualityReport{}, &ServicePolicy{}, &ServiceJob{}, &RolloutPlan{}, &RolloutItem{}}
 
 // openDB 按连接串打开数据库：
 //
@@ -44,11 +45,22 @@ func openDB(dsn string) (*gorm.DB, error) {
 		if err != nil {
 			return nil, fmt.Errorf("无法连接 %s，请检查连接串、网络、证书及数据库权限", driver.Name())
 		}
+		pool, err := d.DB()
+		if err != nil {
+			return nil, err
+		}
+		pool.SetConnMaxLifetime(30 * time.Minute)
+		pool.SetConnMaxIdleTime(5 * time.Minute)
 		d.Logger = sqlLog
 		return d, nil
 	}
 	cfg := &gorm.Config{Logger: sqlLog}
-	d, err := gorm.Open(sqlite.Open(sqlitePath(dsn)+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"), cfg)
+	path := sqlitePath(dsn)
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	d, err := gorm.Open(sqlite.Open(path+sep+"_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"), cfg)
 	if err == nil {
 		if sqlDB, e := d.DB(); e == nil {
 			sqlDB.SetMaxOpenConns(1)
@@ -57,7 +69,14 @@ func openDB(dsn string) (*gorm.DB, error) {
 	return d, err
 }
 
+func isPostgres(dsn string) bool {
+	return strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://")
+}
+
 func postgresDSN(dsn string) string {
+	if strings.HasPrefix(dsn, "postgresql://") {
+		dsn = "postgres://" + strings.TrimPrefix(dsn, "postgresql://")
+	}
 	rest := strings.TrimPrefix(dsn, "postgres://")
 	if strings.HasPrefix(rest, "host=") || strings.Contains(rest, " host=") {
 		return rest
@@ -67,7 +86,7 @@ func postgresDSN(dsn string) string {
 
 func sqlitePath(dsn string) string { return strings.TrimPrefix(dsn, "sqlite3://") }
 func isSQLite(dsn string) bool {
-	return !strings.HasPrefix(dsn, "mysql://") && !strings.HasPrefix(dsn, "postgres://")
+	return !strings.HasPrefix(dsn, "mysql://") && !isPostgres(dsn)
 }
 
 // ---------- 命令行工具 ----------
@@ -81,7 +100,7 @@ func cliRenameUser(oldName, newName string) error {
 		if err := tx.Where("username=?", oldName).First(&u).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&u).Update("username", newName).Error; err != nil {
+		if err := tx.Model(&u).Updates(map[string]any{"username": newName, "api_key": "", "tg_bind_code": ""}).Error; err != nil {
 			return err
 		}
 		return tx.Where("user_id=?", u.ID).Delete(&Session{}).Error
@@ -100,10 +119,7 @@ func cliResetPassword(username string) (string, error) {
 		if err != nil {
 			return err
 		}
-		if err := tx.Model(&user).Update("password_hash", hashPassword(pw)).Error; err != nil {
-			return err
-		}
-		return tx.Where("user_id = ?", user.ID).Delete(&Session{}).Error
+		return replacePassword(tx, user.ID, hashPassword(pw))
 	})
 	if err != nil {
 		return "", err
@@ -116,7 +132,7 @@ func cliClean(kind int, preview bool) (int64, error) {
 	var q *gorm.DB
 	switch kind {
 	case 1:
-		q = db.Model(&Rule{}).Where("in_group_id NOT IN (?) OR (out_group_id <> 0 AND out_group_id NOT IN (?))", db.Model(&DeviceGroup{}).Select("id"), db.Model(&DeviceGroup{}).Select("id"))
+		q = invalidRules(db)
 	case 2:
 		q = db.Model(&Node{}).Where("panel_weight <> ?", 0)
 	default:
@@ -130,7 +146,8 @@ func cliClean(kind int, preview bool) (int64, error) {
 	if kind == 2 {
 		q = q.Update("panel_weight", 0)
 	} else {
-		q = q.Delete(&Rule{})
+		ids, e := cleanRules(db)
+		return int64(len(ids)), e
 	}
 	return q.RowsAffected, q.Error
 }
@@ -145,7 +162,7 @@ func checkDatabaseLayout(conn *gorm.DB) error {
 }
 
 func sameDatabase(src, dst string) bool {
-	if src == dst {
+	if src == dst || (isPostgres(src) && isPostgres(dst) && postgresDSN(src) == postgresDSN(dst)) {
 		return true
 	}
 	if !isSQLite(src) || !isSQLite(dst) {
@@ -227,7 +244,7 @@ func cliCopyDatabase(source, dsn string) error {
 		{"运维状态", copyMonitorTable[OperationState]}, {"运维动作", copyMonitorTable[OperationEvent]}, {"质量日报", copyMonitorTable[QualityReport]},
 		{"节点自愈策略", copyMonitorTable[ServicePolicy]}, {"节点运维任务", copyMonitorTable[ServiceJob]},
 		{"节点批次计划", copyMonitorTable[RolloutPlan]}, {"批次节点明细", copyMonitorTable[RolloutItem]},
-		{"流量回执", copyTable[TrafficReceipt]},
+		{"流量回执", copyTable[TrafficReceipt]}, {"流量归属", copyTable[TrafficArchive]}, {"登记状态", copyTable[NodeRegistration]},
 	}
 	err = db.Transaction(func(src *gorm.DB) error {
 		return dst.Transaction(func(tx *gorm.DB) error {
@@ -246,14 +263,7 @@ func cliCopyDatabase(source, dsn string) error {
 					return err
 				}
 			}
-			if tx.Dialector.Name() == "postgres" {
-				for _, table := range []string{"users", "user_groups", "device_groups", "nodes", "rules", "rule_groups", "orders", "history_streams", "history_points", "incidents", "schedule_decisions", "operation_states", "operation_events", "quality_reports", "service_jobs", "rollout_plans", "rollout_items"} {
-					if err := tx.Exec(fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s','id'), COALESCE(MAX(id),1), COUNT(*)>0) FROM %s`, table, table)).Error; err != nil {
-						return err
-					}
-				}
-			}
-			return nil
+			return copyIdentityLimits(src, tx)
 		})
 	})
 	if err != nil {
@@ -261,6 +271,90 @@ func cliCopyDatabase(source, dsn string) error {
 	}
 	fmt.Println("复制完成。目标库原有会话与卸载任务已清除，运行中的批量计划已暂停，用户需要重新登录。")
 	return nil
+}
+
+// 普通删除保留自增序列。只复制存活行到空库则可能复用已删除账号、规则和节点的编号，
+// 让新记录继承旧订单、流量或运维任务。迁移时按源库序列与历史引用中更大者预留。
+// 这里的表名与列名仅来自静态清单。
+func copyIdentityLimits(src, dst *gorm.DB) error {
+	ids := []struct {
+		table   string
+		history []string
+	}{
+		{"users", []string{"orders.user_id", "traffic_dailies.user_id", "traffic_archives.user_id", "rollout_plans.operator_id"}},
+		{"rules", []string{"traffic_archives.rule_id"}},
+		{"device_groups", []string{"group_traffic_dailies.group_id", "traffic_archives.group_id", "traffic_receipts.group_id"}},
+		{"nodes", []string{"history_streams.source_id", "history_streams.target_id", "service_jobs.node_id", "rollout_items.node_id"}},
+		{"user_groups", nil}, {"rule_groups", nil},
+	}
+	for _, id := range ids {
+		var floor int64
+		var query string
+		switch src.Dialector.Name() {
+		case "sqlite":
+			query = "SELECT COALESCE(MAX(seq),0) FROM sqlite_sequence WHERE name = ?"
+		case "postgres":
+			query = "SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence(?, 'id')::regclass),0)"
+		case "mysql":
+			query = "SELECT COALESCE(MAX(t.AUTO_INCREMENT),1)-1 FROM information_schema.tables t WHERE t.table_schema=DATABASE() AND t.table_name=?"
+		default:
+			return errors.New("无法识别源库的自增序列")
+		}
+		if err := src.Raw(query, id.table).Scan(&floor).Error; err != nil {
+			return fmt.Errorf("读取 %s 的自增序列失败: %w", id.table, err)
+		}
+		for _, ref := range id.history {
+			table, column, _ := strings.Cut(ref, ".")
+			var high int64
+			if err := dst.Table(table).Select("COALESCE(MAX(" + column + "),0)").Scan(&high).Error; err != nil {
+				return err
+			}
+			floor = max(floor, high)
+		}
+		if err := reserveCopiedIDs(dst, id.table, floor); err != nil {
+			return fmt.Errorf("保留 %s 的历史编号失败: %w", id.table, err)
+		}
+	}
+	if dst.Dialector.Name() == "postgres" {
+		for _, table := range []string{"orders", "history_streams", "history_points", "incidents", "schedule_decisions", "operation_states", "operation_events", "quality_reports", "service_jobs", "rollout_plans", "rollout_items"} {
+			if err := reserveCopiedIDs(dst, table, 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func reserveCopiedIDs(tx *gorm.DB, table string, floor int64) error {
+	var current int64
+	if err := tx.Table(table).Select("COALESCE(MAX(id),0)").Scan(&current).Error; err != nil {
+		return err
+	}
+	if tx.Dialector.Name() == "postgres" {
+		// 显式插入主键不会推进 PostgreSQL 的序列。setval 不随事务回滚，只向前调整。
+		if floor = max(current, floor); floor == 0 {
+			return nil
+		}
+		return tx.Exec("SELECT setval(s, GREATEST(COALESCE(pg_sequence_last_value(s),0), ?::bigint), true) FROM (SELECT pg_get_serial_sequence(?,'id')::regclass AS s) seq", floor, table).Error
+	}
+	if floor <= current {
+		return nil
+	}
+	switch tx.Dialector.Name() {
+	case "sqlite":
+		if err := tx.Exec("UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<?", floor, table, floor).Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO sqlite_sequence(name,seq) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name=?)", table, floor, table).Error
+	case "mysql":
+		// ALTER TABLE 会隐式提交。只在同一迁移事务内占用空闲主键再释放，避免部分提交。
+		if err := tx.Exec("INSERT INTO "+table+" (id) VALUES (?)", floor).Error; err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM "+table+" WHERE id=?", floor).Error
+	default:
+		return errors.New("无法识别目标库的自增序列")
+	}
 }
 
 // ---------- 频率限制 ----------
@@ -334,4 +428,49 @@ func limitByUser(c *gin.Context) {
 		return
 	}
 	c.Next()
+}
+
+// 只清理直接引用已经不存在的设备组。查询出错时回滚，不能把查库失败解释为授权被删。
+func invalidRules(tx *gorm.DB) *gorm.DB {
+	groups := tx.Model(&DeviceGroup{}).Select("id")
+	return tx.Model(&Rule{}).Where("in_group_id NOT IN (?) OR (out_group_id <> 0 AND out_group_id NOT IN (?))", groups, groups)
+}
+
+func cleanRules(conn *gorm.DB) ([]uint, error) {
+	var ids []uint
+	err := conn.Transaction(func(tx *gorm.DB) error {
+		var rules []Rule
+		if err := lockRow(invalidRules(tx)).Find(&rules).Error; err != nil {
+			return err
+		}
+		if len(rules) == 0 {
+			return nil
+		}
+		if err := archiveTraffic(tx, rules); err != nil {
+			return err
+		}
+		for _, r := range rules {
+			ids = append(ids, r.ID)
+		}
+		for chunk := range slices.Chunk(ids, 500) {
+			if err := tx.Where("id IN ?", chunk).Delete(&Rule{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (rl *rateLimiter) blocked(key string) bool {
+	if rl == nil {
+		return false
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	s := rl.m[key]
+	return s != nil && time.Since(s.start) <= rl.window && s.n >= rl.limit
 }

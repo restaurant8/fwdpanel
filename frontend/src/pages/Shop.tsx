@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { App as AntApp, Button, Card, Empty, Input, InputNumber, Radio, Space, Typography } from 'antd'
 import { TagOutlined } from '@ant-design/icons'
 import { api, Plan, planTypeLabel } from '../api'
@@ -15,6 +15,7 @@ export default function Shop() {
   const [channel, setChannel] = useState<string>()
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
+  const buying = useRef(false)
 
   const load = useCallback(() => api<ShopData>('GET', '/shop').then(setShop).catch(() => {}), [])
   useEffect(() => {
@@ -30,13 +31,16 @@ export default function Shop() {
   }
 
   const recharge = async () => {
+    if (busy) return
     if (!channel) return message.error('请选择支付通道')
     if (!amount || amount < shop.min_recharge) return message.error(`最小充值金额为 ${shop.min_recharge} 元`)
     setBusy(true)
     try {
       const r = await api<{ pay: { url?: string; qrcode?: string } }>('POST', '/shop/recharge', { amount, channel })
       if (r.pay.url) {
-        window.location.href = r.pay.url // 跳到支付网关；付完会回到「我的订单」
+        const url = new URL(r.pay.url)
+        if (!['https:', 'http:'].includes(url.protocol) || !url.hostname || url.username || url.password || /[\\\s]/.test(r.pay.url)) throw new Error('收银台地址无效')
+        window.location.assign(url.href)
       } else if (r.pay.qrcode) {
         modal.info({
           title: '请用对应的 App 扫码或打开下面的链接付款', width: 520,
@@ -61,12 +65,22 @@ export default function Shop() {
             : '购买后会替换你当前的套餐：已用流量清零，流量、规则数、到期时间等按新套餐重新计算。'}
         </>
       ),
-      onOk: () => api('POST', '/shop/buy', { plan_id: p.id }).then(() => done('购买成功'), (e) => message.error(errMsg(e))),
+      onOk: async () => {
+        if (buying.current) return
+        buying.current = true
+        try {
+          await api('POST', '/shop/buy', { plan_id: p.id, expected_price: p.price })
+          done('购买成功')
+        } catch (e) { message.error(errMsg(e)) }
+        finally { buying.current = false }
+      },
     })
 
   const redeem = () => {
     if (!code.trim()) return message.error('请输入兑换码')
-    api('POST', '/shop/redeem', { code }).then(() => { setCode(''); done('兑换成功') }, (e) => message.error(errMsg(e)))
+    if (busy) return
+    setBusy(true)
+    api('POST', '/shop/redeem', { code }).then(() => { setCode(''); done('兑换成功') }, (e) => message.error(errMsg(e))).finally(() => setBusy(false))
   }
 
   const row = (k: string, v: React.ReactNode) => (
@@ -117,7 +131,7 @@ export default function Shop() {
         <div className="quote" style={{marginTop:14, marginBottom:28}}>如果您有兑换码，则可以免费或低价购买对应的套餐。</div>
         <Space wrap size={14}>
           <Input prefix={<TagOutlined/>} placeholder="兑换码" value={code} onPressEnter={redeem} onChange={(e) => setCode(e.target.value)} />
-          <Button type="primary" onClick={redeem}>兑 换</Button>
+          <Button type="primary" loading={busy} onClick={redeem}>兑 换</Button>
         </Space>
       </Card>
     </>

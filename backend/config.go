@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"gorm.io/gorm"
 	"os"
 	"strconv"
 	"strings"
@@ -29,8 +30,9 @@ func loadPanelConfig(fs *flag.FlagSet, path string) error {
 		return errors.New("无法解析面板配置文件，请检查 YAML 语法和缩进")
 	}
 	aliases := map[string]string{
-		"ha-id":         "ha-id",
-		"database-path": "db", "html-path": "web", "listen": "listen",
+		"proxy-protocol-from": "proxy-protocol-from",
+		"ha-id":               "ha-id",
+		"database-path":       "db", "html-path": "web", "listen": "listen",
 		"max-open-connection": "max-open-connection", "max-idle-connection": "max-idle-connection",
 		"disable-queue": "disable-queue", "disable-gzip": "disable-gzip",
 		"tls-cert": "tls-cert", "tls-key": "tls-key", "offline-node-time": "offline-node-time",
@@ -111,7 +113,14 @@ func pruneOfflineNodes(retention int) {
 			continue
 		}
 		age := max(nodeOnlineWindow, time.Duration(keep)*time.Second)
-		removed += withoutPendingUninstall(db.Where("group_id = ? AND last_seen < ?", id, time.Now().Add(-age))).Delete(&Node{}).RowsAffected
+		var n int64
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			var err error
+			n, err = pruneNodeRows(tx, time.Now().Add(-age), id, 0)
+			return err
+		}); err == nil {
+			removed += n
+		}
 	}
 	if removed > 0 {
 		nudgeAll()

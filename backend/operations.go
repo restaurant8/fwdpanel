@@ -167,13 +167,21 @@ func (s *OperationState) advance(p operationPolicy, r operationReading, now int6
 	if s.LastReport >= r.report {
 		return nil
 	}
+	// 新路由上报可以携带同一探针。仅更新上报连续性，不累加观测时间。
+	continuous := r.UpdatedAt > 0 && s.LastReport > 0 && r.report-s.LastReport < int64(scheduleTTL)
 	bad, clear := r.classify(p, s.Reason)
 	if bad != "down" && bad != "congestion" && (bad != "" || s.Reason == "latency" || s.Reason == "loss" || s.Reason == "failure") &&
 		r.probe > 0 && r.probe == s.LastProbe {
+		if continuous {
+			s.LastReport = r.report
+		}
 		return nil
 	}
 	dt := int(now - s.LastAt)
 	gap := dt < 0 || dt >= int(scheduleTTL/time.Second)
+	if continuous && dt >= 0 && dt <= 45 && s.LastProbe > 0 && r.probe > s.LastProbe && r.probe-s.LastProbe <= 45 {
+		gap = false
+	}
 	s.LastReport, s.LastAt, s.LastProbe = r.report, now, r.probe
 	if gap {
 		dt = 0

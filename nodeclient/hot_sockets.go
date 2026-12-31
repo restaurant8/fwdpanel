@@ -27,10 +27,15 @@ func writeLocal(w io.Writer, v any) error {
 	}
 	var header [4]byte
 	binary.BigEndian.PutUint32(header[:], uint32(len(b)))
-	if _, err = w.Write(header[:]); err != nil {
+	if n, err := w.Write(header[:]); err != nil {
 		return err
+	} else if n != len(header) {
+		return io.ErrShortWrite
 	}
-	_, err = w.Write(b)
+	n, err := w.Write(b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 func readLocal(r io.Reader, v any) error {
@@ -56,6 +61,7 @@ type socketKey struct {
 	Kind string
 }
 type localState struct {
+	DrainV2               bool
 	ID, UID, Config, Base string
 	Auth                  [32]byte
 	Cert, Key             []byte
@@ -75,43 +81,67 @@ func hasReverseHop(out *outCfg) bool {
 }
 
 // 交接期间不允许两代使用独立的限额桶，也不拆开反向连接或 DTLS 的会话状态。
-func (c *control) hotEligible() bool {
+func (c *control) hotEligible() bool { return c.hotBlock() == "" }
+
+func (c *control) hotBlock() string {
 	s := c.service
-	if s == nil || s.worker == nil || s.worker.link == nil || !s.upgradeEnabled || s.previous.Load() != nil || udpConns.Load() != 0 || c.in.udpLive.Load() != 0 {
-		return false
+	switch {
+	case s == nil || !s.upgradeEnabled || blockSystemCommands():
+		return "本机未授权或当前连接不支持远程升级"
+	case s.worker == nil || s.worker.link == nil:
+		return "未启用热升级看护，需等待空闲"
+	case s.previous.Load() != nil:
+		return "正在验证或排空上一代连接"
+	case udpConns.Load() != 0 || c.in.udpLive.Load() != 0:
+		return "正在使用 UDP 会话，需等待空闲"
 	}
 	c.tmu.Lock()
 	busy := len(c.terms) > 0
 	c.tmu.Unlock()
 	if busy {
-		return false
+		return "请先结束在线终端"
 	}
 	c.in.mu.Lock()
 	defer c.in.mu.Unlock()
 	if c.in.revPort != 0 {
-		return false
+		return "反向隧道无法交接，需等待空闲"
 	}
 	for _, l := range c.in.ls {
 		r := l.cfg.Load()
-		if l.err != "" || len(l.lns) == 0 || r == nil || r.UserSpeed > 0 || r.RuleSpeed > 0 || r.ConnLimit > 0 || r.UserConns > 0 || r.IPLimit > 0 || r.RuleIPs > 0 || hasReverseHop(r.Out) {
-			return false
+		switch {
+		case l.err != "" || r == nil:
+			return "入口监听异常，需先恢复"
+		case len(l.lns) == 0:
+			return "存在纯 UDP 规则，需等待空闲"
+		case r.UserSpeed > 0 || r.RuleSpeed > 0 || r.ConnLimit > 0 || r.UserConns > 0 || r.IPLimit > 0 || r.RuleIPs > 0:
+			return "限速或连接配额无法跨进程共享，需等待空闲"
+		case hasReverseHop(r.Out):
+			return "反向隧道无法交接，需等待空闲"
 		}
 	}
 	e := s.out
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.faults != 0 || e.udp != nil || e.wanted != nil && (e.wanted.EnableUDP || len(e.wanted.Reverse) != 0) {
-		return false
+	switch {
+	case e.faults != 0:
+		return "出口监听异常，需先恢复"
+	case e.udp != nil || e.wanted != nil && e.wanted.EnableUDP:
+		return "原生 UDP 出口无法交接，需等待空闲"
+	case e.wanted != nil && len(e.wanted.Reverse) != 0:
+		return "反向隧道无法交接，需等待空闲"
+	case len(c.in.ls)+len(e.listeners) == 0:
+		return "没有可交接的 TCP 监听，空闲时可升级"
 	}
 	if e.wanted != nil {
 		for _, r := range e.wanted.Rules {
 			if hasReverseHop(r.Next) {
-				return false
+				return "链路包含反向隧道，需等待空闲"
 			}
 		}
 	}
-	return len(c.in.ls)+len(e.listeners) > 0
+	return ""
 }
+
 func (c *control) exportListeners(ch *net.UnixConn, t *upgradeTrial) error {
 	cert := startupIdentity
 	if cert == nil || cert.Leaf == nil {
@@ -125,7 +155,7 @@ func (c *control) exportListeners(ch *net.UnixConn, t *upgradeTrial) error {
 	if err != nil {
 		return err
 	}
-	state := localState{Auth: c.service.auth, ID: t.ID, UID: c.uid, Config: t.Config, Base: c.panelURL(), Cert: cert.Leaf.Raw, Key: der, Active: tcpConns.Load()}
+	state := localState{DrainV2: true, Auth: c.service.auth, ID: t.ID, UID: c.uid, Config: t.Config, Base: c.panelURL(), Cert: cert.Leaf.Raw, Key: der, Active: tcpConns.Load()}
 	var sockets []fileSocket
 	add := func(k socketKey, v any) bool {
 		f, ok := v.(fileSocket)
@@ -182,13 +212,15 @@ func (c *control) exportListeners(ch *net.UnixConn, t *upgradeTrial) error {
 }
 
 type oldGeneration struct {
-	ch      *net.UnixConn
-	ports   syncReq
-	auth    [32]byte
-	changes chan drainRequest
-	sockets map[socketKey]*os.File
-	gate    chan struct{}
-	active  atomic.Int64
+	legacy     bool
+	legacyAuth map[uint][32]byte
+	ch         *net.UnixConn
+	ports      syncReq
+	auth       [32]byte
+	changes    chan drainRequest
+	sockets    map[socketKey]*os.File
+	gate       chan struct{}
+	active     atomic.Int64
 	// 串行化验证、提交和撤权与旧进程的消息。
 	mu        sync.Mutex
 	committed bool
@@ -217,15 +249,27 @@ func readInherited(ch *net.UnixConn, t *upgradeTrial, base string) (*oldGenerati
 	if err != nil || !key.PublicKey.Equal(cert.PublicKey) {
 		return nil, nil, errHandoff
 	}
-	old := &oldGeneration{auth: data.Auth, changes: make(chan drainRequest, 4), ch: ch, ports: data.Ports, sockets: make(map[socketKey]*os.File), gate: make(chan struct{})}
+	old := &oldGeneration{legacy: !data.DrainV2, auth: data.Auth, changes: make(chan drainRequest, 4), ch: ch, ports: data.Ports, sockets: make(map[socketKey]*os.File), gate: make(chan struct{})}
 	old.active.Store(data.Active)
+	ok := false
+	defer func() {
+		if !ok {
+			for _, f := range old.sockets {
+				f.Close()
+			}
+		}
+	}()
 	for _, k := range data.Sockets {
 		f, err := receiveFile(ch)
 		if err != nil || old.sockets[k] != nil {
+			if f != nil {
+				f.Close()
+			}
 			return nil, nil, errHandoff
 		}
 		old.sockets[k] = f
 	}
+	ok = true
 	ch.SetDeadline(time.Time{})
 	return old, &tls.Certificate{Certificate: [][]byte{data.Cert}, PrivateKey: key, Leaf: cert}, nil
 }

@@ -103,6 +103,7 @@ var errOperationConflict = errors.New("运维策略已被修改，请刷新后�
 func saveOperationPolicy(tx *gorm.DB, p operationPolicy, now time.Time) (operationPolicy, error) {
 	operationsMu.Lock()
 	defer operationsMu.Unlock()
+	adjusted := map[opKey]OperationState{}
 	err := tx.Transaction(func(t *gorm.DB) error {
 		old, err := readOperationPolicy(t)
 		if err != nil {
@@ -141,6 +142,7 @@ func saveOperationPolicy(tx *gorm.DB, p operationPolicy, now time.Time) (operati
 				s.Pct = max(p.FloorPct, s.Pct)
 				s.Elapsed = (s.Pct - p.FloorPct) * p.RampSec / (100 - p.FloorPct)
 			}
+			adjusted[s.key()] = s
 			changes.states = append(changes.states, s)
 		}
 		return changes.persist(t)
@@ -160,6 +162,10 @@ func saveOperationPolicy(tx *gorm.DB, p operationPolicy, now time.Time) (operati
 					} else if !p.includes(k.group) {
 						r.Reason = "excluded"
 					}
+				}
+				if state, ok := adjusted[k]; ok && r.Stage != "inactive" {
+					r.Pct = state.Pct
+					r.ProgressPct = state.progress(p)
 				}
 				view.routes[k] = r
 			}

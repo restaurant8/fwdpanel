@@ -29,26 +29,53 @@ func rollHistory(tx *gorm.DB, span, next int, before int64) error {
 				return err
 			}
 			var coarse []HistoryPoint
+			var existing []HistoryPoint
+			if err := t.Where("stream_id=? AND span>=? AND at>=? AND at<?", oldest.StreamID, next, historyFloor(oldest.At, next), end).Find(&existing).Error; err != nil {
+				return err
+			}
+			buckets := map[int64]HistoryPoint{}
+			for _, e := range existing {
+				buckets[e.At] = e
+			}
 			for i := 0; i < len(rows); {
 				at := historyFloor(rows[i].At, next)
 				var value monitorValue
+				valid := false
+				prior, found := buckets[at]
+				if found {
+					valid = value.merge(prior) == nil
+				}
 				for i < len(rows) && historyFloor(rows[i].At, next) == at {
-					if err := value.merge(rows[i]); err != nil {
-						return err
+					if value.merge(rows[i]) == nil {
+						valid = true
+					} else {
+						log.Printf("历史点 #%d 内容损坏，跳过该样本", rows[i].ID)
 					}
 					i++
+				}
+				if !valid {
+					continue
 				}
 				p, err := value.point(oldest.StreamID, at, next)
 				if err != nil {
 					return err
 				}
-				coarse = append(coarse, p)
+				if found {
+					if err := t.Model(&prior).Updates(map[string]any{"state": p.State, "data": p.Data}).Error; err != nil {
+						return err
+					}
+				} else {
+					coarse = append(coarse, p)
+				}
 			}
 			if len(rows) == 0 {
 				return nil
 			}
 			if err := t.Where(where, args...).Delete(&HistoryPoint{}).Error; err != nil {
 				return err
+			}
+			if len(coarse) == 0 {
+				return nil
 			}
 			return t.CreateInBatches(&coarse, 100).Error
 		})

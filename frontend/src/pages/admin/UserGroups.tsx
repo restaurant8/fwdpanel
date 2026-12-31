@@ -46,9 +46,9 @@ export default function AdminUserGroups() {
       content: (
         <>
           <p>1. 本页可以设置用户组的 ID - 名称 对应关系。也可以不命名，直接使用数字分组。</p>
-          <p>2. 用户组 #0 是最基本的用户组，代表该用户新注册，未购买套餐，不能使用转发。</p>
-          <p>3. 删除用户组不会对用户产生实际影响。</p>
-          <p>4. 用户可以看到自己所在分组的名称，如果分组未命名，则显示用户组 ID。</p>
+          <p>2. 用户组 #0 表示未分组，可使用未限制用户组的设备。</p>
+          <p>3. 删除后组员回到未分组，已有会话和探针密钥失效。设备组和套餐中的 ID 引用仍保留，重新分配前请核对权限。</p>
+          <p>4. 普通用户在个人资料中可查看自己的用户组 ID。</p>
         </>
       ),
     })
@@ -71,7 +71,7 @@ export default function AdminUserGroups() {
             render: (_, g) => (
               <Space>
                 <Button icon={<EditOutlined />} onClick={() => setD({ id: g.id, newId: g.id, name: g.name })} />
-                <Popconfirm title={`删除用户组「${g.name || g.id}」？`} onConfirm={() => api('DELETE', `/admin/usergroups/${g.id}`).then(load, (e) => message.error(errMsg(e)))}>
+                <Popconfirm title={`删除用户组「${g.name || g.id}」？组员将变为未分组并下线，部分转发可能停止。`} onConfirm={() => api('DELETE', `/admin/usergroups/${g.id}`).then(load, (e) => message.error(errMsg(e)))}>
                   <Button icon={<DeleteOutlined />} />
                 </Popconfirm>
               </Space>

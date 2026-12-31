@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/subtle"
+	"errors"
+	"gorm.io/gorm"
+
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,13 +55,13 @@ var tgAPIBase = func() string {
 	return "https://api.telegram.org"
 }()
 
-var tgHTTP = &http.Client{Timeout: 15 * time.Second}
+var tgHTTP = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func tgCall(token, method string, body any, into any) error {
 	raw, _ := json.Marshal(body)
 	res, err := tgHTTP.Post(tgAPIBase+"/bot"+token+"/"+method, "application/json", bytes.NewReader(raw))
 	if err != nil {
-		return fmt.Errorf("连接 Telegram 失败: %w", err)
+		return errors.New("无法连接 Telegram，请稍后重试")
 	}
 	defer res.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -72,10 +74,12 @@ func tgCall(token, method string, body any, into any) error {
 		return fmt.Errorf("Telegram 返回了无法识别的内容 (HTTP %d)", res.StatusCode)
 	}
 	if !r.OK {
-		return fmt.Errorf("Telegram: %s", r.Description)
+		return errors.New("Telegram 拒绝了请求，请检查机器人设置")
 	}
 	if into != nil {
-		json.Unmarshal(r.Result, into)
+		if json.Unmarshal(r.Result, into) != nil {
+			return errors.New("Telegram 返回的数据格式异常")
+		}
 	}
 	return nil
 }
@@ -83,7 +87,7 @@ func tgCall(token, method string, body any, into any) error {
 // tgSend 给一个聊天发消息。推送没启用或发送失败时只记日志，不影响主流程。
 func tgSend(chatID int64, text string) {
 	cfg := loadPush()
-	if !cfg.TGEnabled || cfg.BotToken == "" || chatID == 0 {
+	if !panelCluster.ready() || !cfg.TGEnabled || cfg.BotToken == "" || chatID == 0 {
 		return
 	}
 	go func() {
@@ -101,53 +105,119 @@ func notifyUser(u *User, text string) {
 
 func notifyAdmins(text string) {
 	var admins []User
-	db.Where("admin = ? AND tg_chat_id <> 0", true).Find(&admins)
+	db.Where("admin = ? AND enabled = ? AND tg_chat_id <> 0", true, true).Find(&admins)
 	for i := range admins {
 		tgSend(admins[i].TGChatID, text)
 	}
 }
 
-// webhookSecret 是注册 Webhook 时交给 Telegram 的密钥，Telegram 回调时会带上，用来确认回调确实来自它。
-func webhookSecret(token string) string {
-	h := sha256.Sum256([]byte("fwdpanel-webhook|" + token))
-	return hex.EncodeToString(h[:16])
+// Webhook 密钥只存储在内部 KV。注册成功后原子替换；旧版配置首次启动时迁移。
+const hookKey = "telegram_webhook_auth"
+
+var hookMu, bindingMu sync.Mutex
+
+type hookAuth struct {
+	Secret string
+	Bot    string
 }
 
-// handleAdminSavePush 保存推送设置；启用了机器人时顺便向 Telegram 注册 Webhook。
+func validHook(token, secret string) bool {
+	if len(secret) != 64 {
+		return false
+	}
+	var auth hookAuth
+	return readKV(db, hookKey, &auth) == nil && auth.Bot == uninstallTokenHash(token) && subtle.ConstantTimeCompare([]byte(secret), []byte(auth.Secret)) == 1
+}
+func configurePush(cfg pushConfig, tag string, actor *gin.Context) (string, error) {
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if actor != nil {
+			if err := recheckAdmin(tx, actor); err != nil {
+				return err
+			}
+		}
+		return checkSetting(tx, "push", tag)
+	}); err != nil {
+		return "", err
+	}
+	auth := hookAuth{}
+	if cfg.TGEnabled {
+		if cfg.BotToken == "" || strings.ContainsAny(cfg.BotToken, "/?#@\\ ") {
+			return "", shopError("请检查机器人凭据")
+		}
+		var bot struct{ Username string }
+		if err := tgCall(cfg.BotToken, "getMe", gin.H{}, &bot); err != nil {
+			return "", shopError("无法验证机器人，请核对配置")
+		}
+		if cfg.Webhook != "" {
+			if !paymentURL(cfg.Webhook) || !strings.HasPrefix(cfg.Webhook, "https://") {
+				return "", shopError("Webhook 需要有效的 HTTPS 地址")
+			}
+			auth = hookAuth{Secret: randHex(32), Bot: uninstallTokenHash(cfg.BotToken)}
+			if err := tgCall(cfg.BotToken, "setWebhook", gin.H{"url": cfg.Webhook, "secret_token": auth.Secret, "allowed_updates": []string{"message"}}, nil); err != nil {
+				return "", shopError("注册 Webhook 失败，请重试")
+			}
+		}
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	key, _ := json.Marshal(auth)
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if actor != nil {
+			if err := recheckAdmin(tx, actor); err != nil {
+				return err
+			}
+		}
+		if err := saveSetting(tx, "push", tag, string(raw)); err != nil {
+			return err
+		}
+		return tx.Save(&KV{Key: hookKey, Value: string(key)}).Error
+	})
+	return settingTag(string(raw)), err
+}
+func migrateWebhook() {
+	var row KV
+	if db.Take(&row, &KV{Key: "push"}).Error != nil {
+		return
+	}
+	var cfg pushConfig
+	if json.Unmarshal([]byte(row.Value), &cfg) != nil || !cfg.TGEnabled || cfg.Webhook == "" {
+		return
+	}
+	var auth hookAuth
+	if err := readKV(db, hookKey, &auth); !errors.Is(err, gorm.ErrRecordNotFound) {
+		return
+	}
+	if _, err := configurePush(cfg, settingTag(row.Value), nil); err != nil {
+		log.Print("旧版 Telegram Webhook 尚未迁移，请在推送设置中重新保存")
+	}
+}
 func handleAdminSavePush(c *gin.Context) {
 	var cfg pushConfig
 	if c.ShouldBindJSON(&cfg) != nil {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	saveKV("push", cfg)
-	if !cfg.TGEnabled || cfg.BotToken == "" {
-		c.JSON(200, gin.H{"ok": true, "msg": "已保存（未启用 Telegram Bot）"})
+	tag, err := configurePush(cfg, c.GetHeader("If-Match"), c)
+	if errors.Is(err, errSettingConflict) {
+		fail(c, 409, err.Error())
 		return
 	}
-	var me struct {
-		Username string `json:"username"`
-	}
-	if err := tgCall(cfg.BotToken, "getMe", gin.H{}, &me); err != nil {
-		fail(c, 400, "设置已保存，但 Bot Token 验证失败: "+err.Error())
+	if shopFailed(c, err) {
 		return
 	}
-	if cfg.Webhook != "" {
-		err := tgCall(cfg.BotToken, "setWebhook", gin.H{"url": cfg.Webhook, "secret_token": webhookSecret(cfg.BotToken),
-			"allowed_updates": []string{"message"}}, nil)
-		if err != nil {
-			fail(c, 400, "设置已保存，但注册 Webhook 失败: "+err.Error())
-			return
-		}
-	}
-	c.JSON(200, gin.H{"ok": true, "msg": "已保存，机器人 @" + me.Username + " 可用"})
+	c.Header("ETag", tag)
+	c.JSON(200, gin.H{"ok": true, "msg": "已保存推送设置"})
 }
 
 // handleTelegramWebhook 接收 Telegram 的消息，处理绑定和解绑命令。
 func handleTelegramWebhook(c *gin.Context) {
 	cfg := loadPush()
 	if !cfg.TGEnabled || cfg.BotToken == "" ||
-		c.GetHeader("X-Telegram-Bot-Api-Secret-Token") != webhookSecret(cfg.BotToken) {
+		!validHook(cfg.BotToken, c.GetHeader("X-Telegram-Bot-Api-Secret-Token")) {
 		c.Status(403)
 		return
 	}
@@ -169,15 +239,34 @@ func handleTelegramWebhook(c *gin.Context) {
 	switch {
 	case len(f) == 2 && (f[0] == "/bind" || f[0] == "/start"):
 		var u User
-		if db.First(&u, "tg_bind_code = ? AND tg_bind_code <> ''", f[1]).Error != nil {
+		// 同一聊天只能关联一个账号。锁定并一次性消费绑定码，失败不影响原绑定。
+		bindingMu.Lock()
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := lockRow(tx).First(&u, "tg_bind_code=? AND tg_bind_code<>'' AND enabled=?", f[1], true).Error; err != nil {
+				return err
+			}
+			if u.TGBindCode != f[1] {
+				return gorm.ErrRecordNotFound
+			}
+			if err := tx.Model(&User{}).Where("tg_chat_id=?", chat).Update("tg_chat_id", 0).Error; err != nil {
+				return err
+			}
+			return tx.Model(&u).Updates(map[string]any{"tg_chat_id": chat, "tg_bind_code": ""}).Error
+		})
+		bindingMu.Unlock()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			reply = "绑定码无效或已过期，请回到面板重新获取。"
+		} else if err != nil {
+			c.Status(503)
+			return
 		} else {
-			db.Model(&User{}).Where("tg_chat_id = ?", chat).Update("tg_chat_id", 0) // 一个 Telegram 账号只绑一个面板账号
-			db.Model(&u).Updates(map[string]any{"tg_chat_id": chat, "tg_bind_code": ""})
 			reply = "已关联面板账号 " + u.Username + "。"
 		}
 	case len(f) == 1 && f[0] == "/unbind":
-		db.Model(&User{}).Where("tg_chat_id = ?", chat).Update("tg_chat_id", 0)
+		if db.Model(&User{}).Where("tg_chat_id=?", chat).Update("tg_chat_id", 0).Error != nil {
+			c.Status(503)
+			return
+		}
 		reply = "已取消关联。"
 	}
 	go tgCall(cfg.BotToken, "sendMessage", gin.H{"chat_id": chat, "text": reply}, nil)
@@ -191,20 +280,24 @@ func handleTelegramBind(c *gin.Context) {
 		fail(c, 400, "站点没有启用 Telegram 推送")
 		return
 	}
-	var me struct {
+	var bot struct {
 		Username string `json:"username"`
 	}
-	if err := tgCall(cfg.BotToken, "getMe", gin.H{}, &me); err != nil {
+	if err := tgCall(cfg.BotToken, "getMe", gin.H{}, &bot); err != nil {
 		fail(c, 502, err.Error())
 		return
 	}
 	code := randHex(6)
-	db.Model(freshUser(c)).Update("tg_bind_code", code)
-	c.JSON(200, gin.H{"code": code, "bot": me.Username})
+	if dbFail(c, db.Model(me(c)).Update("tg_bind_code", code).Error) {
+		return
+	}
+	c.JSON(200, gin.H{"code": code, "bot": bot.Username})
 }
 
 func handleTelegramUnbind(c *gin.Context) {
-	db.Model(&User{}).Where("id = ?", me(c).ID).Updates(map[string]any{"tg_chat_id": 0, "tg_bind_code": ""})
+	if dbFail(c, db.Model(&User{}).Where("id = ?", me(c).ID).Updates(map[string]any{"tg_chat_id": 0, "tg_bind_code": ""}).Error) {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -216,7 +309,9 @@ func handleSetPush(c *gin.Context) {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	db.Model(&User{}).Where("id = ?", me(c).ID).Update("push_off", req.Off)
+	if dbFail(c, db.Model(&User{}).Where("id = ?", me(c).ID).Update("push_off", req.Off).Error) {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -240,7 +335,12 @@ func (p *pushConfig) graceFor(groupID uint) time.Duration {
 }
 
 func watchLoop() {
+	baseline := panelCluster != nil
+	go migrateWebhook()
 	for now := range time.Tick(15 * time.Second) {
+		if !panelCluster.ready() {
+			continue
+		}
 		pruneStaleLive(now)
 		cfg := loadPush()
 		if !cfg.TGEnabled || cfg.BotToken == "" {
@@ -248,7 +348,10 @@ func watchLoop() {
 		}
 		watchMu.Lock()
 		var nodes []Node
-		db.Find(&nodes)
+		if db.Find(&nodes).Error != nil {
+			watchMu.Unlock()
+			continue
+		}
 		groups := map[uint]string{}
 		for _, n := range nodes {
 			name, ok := groups[n.GroupID]
@@ -262,6 +365,9 @@ func watchLoop() {
 			switch {
 			case off && !offlineNoted[n.ID]:
 				offlineNoted[n.ID] = true
+				if baseline {
+					continue
+				}
 				notifyAdmins(fmt.Sprintf("⚠️ 设备离线\n设备组: %s\n节点: %s (%s)\n最后在线: %s", name, n.Name, n.IP, n.LastSeen.Format("01-02 15:04:05")))
 			case !off && offlineNoted[n.ID]:
 				delete(offlineNoted, n.ID)
@@ -269,7 +375,10 @@ func watchLoop() {
 			}
 		}
 		var users []User
-		db.Where("tg_chat_id <> 0 AND push_off = ?", false).Find(&users)
+		if db.Where("tg_chat_id <> 0 AND push_off = ? AND enabled = ?", false, true).Find(&users).Error != nil {
+			watchMu.Unlock()
+			continue
+		}
 		for i := range users {
 			u := &users[i]
 			state := ""
@@ -285,6 +394,9 @@ func watchLoop() {
 				continue
 			}
 			userNoted[u.ID] = state
+			if baseline {
+				continue
+			}
 			switch state {
 			case "traffic":
 				notifyUser(u, "你的流量已用完，转发规则已暂停。请续费或购买流量包。")
@@ -294,6 +406,7 @@ func watchLoop() {
 				notifyUser(u, "你的套餐将在 "+u.ExpireAt.Format("2006-01-02 15:04")+" 到期，请及时续费。")
 			}
 		}
+		baseline = false
 		watchMu.Unlock()
 	}
 }

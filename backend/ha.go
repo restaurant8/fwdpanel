@@ -45,6 +45,9 @@ func (h *panelHA) run(startWorkers func()) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2100*time.Millisecond)
 		term, err := h.tick(ctx, active)
+		if err != nil {
+			h.discardReadOnly(err)
+		}
 		cancel()
 		// Never publish a delayed success after the local safety window.
 		deadline := start.Add(haSafety)
@@ -61,12 +64,25 @@ func (h *panelHA) run(startWorkers func()) {
 		} else {
 			healthy = true
 			h.uncertain.Store(false)
-			h.observed.Store(&deadline)
+			if term.number == 0 {
+				// 备用只由选举循环刷新一次。外部探测使用已发布的只读快照，无法挤占接管锁。
+				ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+				refreshErr := refreshNodeAddress(ctx)
+				cancel()
+				if refreshErr == nil {
+					h.observed.Store(&deadline)
+				} else {
+					h.observed.Store(nil)
+				}
+			}
 			if term.number > 0 {
 				if !active {
 					addressWrite.Lock()
 					ctx, cancel := context.WithDeadline(context.Background(), deadline)
 					err = refreshNodeAddress(ctx)
+					if err == nil {
+						err = loadTakeoverMode(ctx)
+					}
 					cancel()
 					if err == nil && time.Now().Before(deadline) {
 						now := time.Now()
@@ -123,15 +139,8 @@ func (h *panelHA) gate(c *gin.Context) {
 		// An inactive replica can prove its identity and test WSS, but may
 		// never register a control connection or send a configuration.
 		if standbyProbe(c) && h.until.Load() == nil && fresh(&h.observed) {
-			addressWrite.Lock()
-			ctx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
-			ok := h.ready() || refreshNodeAddress(ctx) == nil
-			cancel()
-			addressWrite.Unlock()
-			if ok {
-				c.Next()
-				return
-			}
+			c.Next()
+			return
 		}
 	}
 	c.Header("Retry-After", "2")

@@ -22,9 +22,14 @@ function TerminalView({ nodeId }: { nodeId: number }) {
     // 浏览器的 WebSocket 不能带请求头，所以连上后的第一条消息用来鉴权
     ws.onopen = () => send({ t: 'auth', token: getToken(), cols: term.cols, rows: term.rows })
     ws.onmessage = (ev) => {
-      const m = JSON.parse(ev.data)
-      if (m.t === 'out') term.write(Uint8Array.from(atob(m.d), (c) => c.charCodeAt(0)))
-      else if (m.t === 'exit') term.write(`\r\n\x1b[33m[${m.d || '连接已结束'}]\x1b[0m\r\n`)
+      try {
+        const m = JSON.parse(ev.data)
+        if (m.t === 'out') term.write(Uint8Array.from(atob(m.d), (c) => c.charCodeAt(0)))
+        else if (m.t === 'exit') {
+          const reason = typeof m.d === 'string' ? m.d.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 160) : ''
+          term.write(`\r\n\x1b[33m[${reason || '连接已结束'}]\x1b[0m\r\n`)
+        }
+      } catch { ws.close() }
     }
     ws.onclose = () => term.write('\r\n\x1b[90m[已断开]\x1b[0m\r\n')
 
@@ -41,6 +46,9 @@ function TerminalView({ nodeId }: { nodeId: number }) {
       window.removeEventListener('resize', refit)
       onData.dispose()
       onResize.dispose()
+      ws.onmessage = null
+      ws.onclose = null
+      ws.onopen = null
       ws.close()
       term.dispose()
     }

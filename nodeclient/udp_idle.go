@@ -21,10 +21,14 @@ type datagramIdle struct {
 	interval time.Duration
 	timer    *time.Timer
 	conns    []net.Conn
+	onIdle   func()
 }
 
 func watchDatagrams(interval time.Duration, conns ...net.Conn) *datagramIdle {
-	d := &datagramIdle{last: time.Now(), interval: interval, conns: conns}
+	return watchIdle(interval, nil, conns...)
+}
+func watchIdle(interval time.Duration, onIdle func(), conns ...net.Conn) *datagramIdle {
+	d := &datagramIdle{last: time.Now(), interval: interval, conns: conns, onIdle: onIdle}
 	d.mu.Lock()
 	d.timer = time.AfterFunc(interval, d.check)
 	d.mu.Unlock()
@@ -59,6 +63,9 @@ func (d *datagramIdle) check() {
 	}
 	d.timer = nil
 	d.mu.Unlock()
+	if d.onIdle != nil {
+		d.onIdle()
+	}
 	for _, c := range d.conns {
 		closeUDPTransport(c)
 	}

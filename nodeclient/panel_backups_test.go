@@ -222,6 +222,10 @@ func TestBackupProofAndTrial(t *testing.T) {
 			offer = panelBackups{URLs: []string{server.URL}, Revision: 24, Key: hex.EncodeToString(pub)}
 			a.backup.update(&offer, "in")
 			c := &control{url: moveSource, token: moveToken, uid: "device"}
+			if tc == "success" {
+				c = handoffFixture(t, "success")
+				c.token, c.uid = moveToken, "device"
+			}
 			req := &syncReq{UID: "device", Traffic: map[uint]int64{1: 12}, TrafficID: "keep-this-batch", PanelURL: moveSource, PanelBackup: a.backup.report()}
 			if tc == "maintenance" {
 				c.maintenance.Lock()
@@ -252,5 +256,22 @@ func TestBackupProofAndTrial(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBackupProofTemporaryStatus(t *testing.T) {
+	for _, code := range []int{408, 429, 503, 403, 404} {
+		s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "" {
+				t.Error("unexpected credential")
+			}
+			w.WriteHeader(code)
+		}))
+		err := provePanel(t.Context(), s.Client(), s.URL, strings.Repeat("a", 64), false)
+		s.Close()
+		temporary := code == 408 || code == 429 || code == 503
+		if temporarySyncFailure(err) != temporary || errors.Is(err, errBackupIdentity) == temporary {
+			t.Fatalf("%d: %v", code, err)
+		}
 	}
 }

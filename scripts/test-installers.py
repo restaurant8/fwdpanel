@@ -38,9 +38,12 @@ class Installers(unittest.TestCase):
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(sandbox.cleanup)
-        self.base = root = Path(sandbox.name)
-        for name in ("etc/systemd/system", "etc/ssl", "proc", "opt", "bin", "dist", "node", "panel"):
-            (root / name).mkdir(parents=True)
+        self.base = root = Path(sandbox.name).resolve()
+        for name in ("etc/systemd/system", "etc/ssl", "proc", "opt", "usr/local/bin", "bin", "dist", "node", "panel"):
+            (root / name).mkdir(mode=0o755, parents=True)
+        self.fwd = root / "usr/local/bin/fwd"
+        self.env = dict(PATH=f"{root}/bin:{root}/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                        HERE=str(root), TMPDIR=str(root))
         (root / "etc/ssl/cert.pem").write_text("test CA bundle\n")
         self.node = root / "node/install.sh"
         self.panel = root / "panel/install.sh"
@@ -54,9 +57,10 @@ class Installers(unittest.TestCase):
         self.cpu.write_text("flags: avx2 bmi2 fma\n")
         for path in (self.node, self.panel):
             text = (SCRIPTS / (path.parent.name + "-install.sh")).read_text()
-            for prefix in ("/opt", "/etc", "/proc"):
+            for prefix in ("/usr/local/bin", "/opt", "/etc", "/proc"):
                 text = text.replace(prefix, str(root) + prefix)
-            path.write_text(text)
+            # 引导和安装后生成的菜单只读取测试传入的终端或标准输入。
+            path.write_text(text.replace("</dev/tty", ""))
 
         def stub(name, text):
             path = root / "bin" / name
@@ -67,6 +71,20 @@ class Installers(unittest.TestCase):
         stub("id", "echo 0")
         stub("sleep", ":")
         stub("hostname", "echo 192.0.2.1")
+        stub("journalctl", '''echo "journalctl $*" >> "$HERE/calls"
+echo "address already in use, NYA_PROXY=proxy-secret, token=test-secret"''')
+        # 模拟 root 安装，保留临时文件的实际权限，以便验证不安全的写权限。
+        stub("stat", r'''
+path="${!#}"
+[[ $1 == -c && $path == "$HERE/"* ]] || exit 1
+case $OSTYPE in
+  darwin*) mode=$(/usr/bin/stat -f %Lp "$path") || exit 1 ;;
+  *) mode=$(/usr/bin/stat -c %a "$path") || exit 1 ;;
+esac
+owner=0
+if [[ $path == "$OTHER_OWNER" ]]; then owner=1000; fi
+out=${2//%u/$owner}
+echo "${out//%a/$mode}"''')
         for tool in ("apt-get", "yum", "dnf", "sysctl", "modprobe"):
             stub(tool, 'echo forbidden >> "$HERE/urls"; exit 1')
         stub("systemctl", r'''
@@ -76,12 +94,15 @@ case $1 in
   cat) exit 1 ;;
   show)
     case $2 in
-      --property=FragmentPath) echo "$HERE/etc/systemd/system/fwdpanel.service" ;;
+      --property=FragmentPath) echo "$HERE/etc/systemd/system/${!#}" ;;
       --property=DropInPaths) echo "${DROP_IN:-}" ;;
+      --property=ActiveState) echo "${ACTIVE_STATE:-active}" ;;
       *) exit 1 ;;
     esac ;;
   enable) if [[ $2 == --now ]]; then touch "$HERE/new"; fi ;;
-  stop|restart) rm -f "$HERE/new" ;;
+  stop|restart)
+    rm -f "$HERE/new"
+    if [[ $1 == restart && -f $HERE/fail-restart ]]; then rm -f "$HERE/fail-restart"; exit 1; fi ;;
   is-active)
     if [[ -n $FAIL_ADDRESS ]] && grep -Fq -- "$FAIL_ADDRESS" "$HERE/etc/systemd/system/fwdpanel.service"; then exit 1; fi
     [[ -z $FAIL_START || ! -f $HERE/new ]] ;;
@@ -113,18 +134,31 @@ esac''')
             names.append(name)
         checksums(self.server, *names)
 
-    def install(self, script, args, ok=True, **extra):
+    def install(self, script, args, ok=True, answers=None, **extra):
         (self.base / "new").unlink(missing_ok=True)
-        env = dict(PATH=f"{self.base}/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                   HERE=str(self.base), S="test", **extra)
-        result = subprocess.run(["bash", str(script), *args], cwd=self.base, env=env,
-                                capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=10)
+        env = {**self.env, **extra}
+        if script == self.node:
+            env.setdefault("S", "test")
+        # 运行测试根中的入口本身，验证可执行权限，绝不从宿主 PATH 查找 fwd。
+        cmd = [str(self.fwd)] if script == self.fwd else ["bash", str(script)]
+        result = subprocess.run([*cmd, *args], cwd=self.base, env=env, capture_output=True,
+                                input=answers, stdin=subprocess.DEVNULL if answers is None else None,
+                                text=True, timeout=10)
         combined = result.stdout + result.stderr + self.urls.read_text() + self.calls.read_text()
-        self.assertNotIn("secret", combined)
+        self.assertFalse("secret" in combined, "安装或管理输出泄露凭据，已隐藏原文")
         self.assertEqual(result.returncode == 0, ok, combined)
         self.assertEqual(list((self.base / "opt").glob(".*")), [], combined)
         self.assertEqual(list((self.base / "etc/systemd/system").glob(".fwdpanel.*")), [], combined)
+        self.assertEqual(list(self.fwd.parent.glob(".fwd.*")), [], combined)
         return result.stdout + result.stderr
+
+    def menu(self, answers, **extra):
+        self.assertTrue(self.fwd.is_file() and not self.fwd.is_symlink())
+        return self.install(self.fwd, [], answers=answers, **extra)
+
+    def assert_no_changes(self):
+        self.assertNotRegex(self.calls.read_text(), r"(?m)^(start|stop|restart|enable|disable|daemon-reload)\b")
+        self.assertFalse(self.urls.read_text())
 
     def panel_files(self):
         panel = self.panel.parent / "panel"
@@ -134,15 +168,13 @@ esac''')
         self.managed = self.base / "opt/fwdpanel/manage.sh"
 
     def guided_panel(self, answers, ok=True):
-        self.panel.write_text(self.panel.read_text().replace("</dev/tty", ""))
-        checksums(self.panel.parent, "install.sh", "panel")
         return self.guided(self.panel, answers, ok=ok, NO_DOWNLOAD="1")
 
     def guided(self, script, answers, args=(), ok=True, **extra):
         # Route the temporary installer copy's prompts to a dedicated PTY.
         # No process takes control of the caller's terminal. The Linux
         # integration test exercises /dev/tty with an actual login session.
-        env = dict(PATH=f"{self.base}/bin:/usr/bin:/bin:/usr/sbin:/sbin", HERE=str(self.base), **extra)
+        env = {**self.env, **extra}
         master, slave = os.openpty()
         try:
             with subprocess.Popen(["bash", str(script), *args], cwd=self.base, env=env, stdin=slave,
@@ -171,22 +203,273 @@ esac''')
                                     # macOS waits for previous echoed input to drain
                                     # before switching the PTY to no-echo mode.
                                     if select.select([master], [], [], .01)[0]:
-                                        self.assertNotIn(b"secret", os.read(master, 4096))
+                                        self.assertFalse(b"secret" in os.read(master, 4096), "终端回显了凭据")
                             os.write(master, (value + "\n").encode())
                     output += child.communicate(timeout=12)[0]
                 finally:
                     if child.poll() is None:
                         child.kill()
             text = output.decode()
-            self.assertNotIn("secret", text)
+            self.assertFalse("secret" in text + self.calls.read_text() + self.urls.read_text(), "交互输出泄露凭据，已隐藏原文")
             self.assertEqual(child.returncode == 0, ok, text)
             return text
         finally:
             os.close(master)
             os.close(slave)
 
+    def test_shared_launcher_source(self):
+        def launcher(role):
+            script = (SCRIPTS / f"{role}-install.sh").read_text()
+            self.assertEqual(script.count("# BEGIN FWD_MENU"), 1)
+            self.assertEqual(script.count("# END FWD_MENU"), 1)
+            return script.split("# BEGIN FWD_MENU")[1].split("# END FWD_MENU")[0]
+        self.assertEqual(launcher("panel"), launcher("node"))
+
+    def test_fwd_panel_then_multiple_nodes(self):
+        self.panel_files()
+        self.assertIn("输入 fwd", self.install(self.panel, ["-domain", "admin.test,nodes.test"]))
+        launcher = digest(self.fwd)
+        (self.managed.parent / "data/admin-password.txt").write_text("panel-secret")
+        self.assertIn("admin.test", self.menu("1\n0\n"))
+        # 故意先安装排序靠后的出口，再安装入口。
+        self.install(self.node, CONNECT, S="z_out", NYA_PROXY=PROXY)
+        self.install(self.node, ["-t", "entry-secret", "-u", "https://panel.invalid"], S="a_in")
+        self.assertEqual(digest(self.fwd), launcher)
+        for path in [self.fwd, *(self.base / "opt").glob("*/manage.sh")]:
+            self.assertFalse("-secret" in path.read_text(), "管理脚本保存了凭据")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.urls.write_text("")
+        self.calls.write_text("")
+        for answer in ("", "\n", "0\n"):
+            view = self.menu(answer)
+            self.assertRegex(view, r"1\) 面板\s+2\) 节点\s+a_in\s+3\) 节点\s+z_out")
+        self.assertFalse(self.calls.read_text())
+        for number, service in enumerate(["fwdpanel", "a_in", "z_out"], 1):
+            with self.subTest(service=service):
+                self.calls.write_text("")
+                view = self.menu(f"999\n{number}\n1\n0\n0\n")
+                self.assertIn(service, self.calls.read_text(), view)
+                self.assert_no_changes()
+
+    def test_fwd_node_first_and_reinstall(self):
+        self.assertIn("输入 fwd", self.install(self.node, CONNECT, NYA_PROXY=PROXY))
+        launcher = digest(self.fwd)
+        self.calls.write_text("")
+        self.urls.write_text("")
+        self.assertIn("代理", self.guided(self.fwd, "1\n0\n"))
+        self.assertIn("test.service", self.calls.read_text())
+        self.assert_no_changes()
+        self.panel_files()
+        self.install(self.panel, ["-port", "8080"])
+        self.install(self.node, UPGRADE)
+        self.assertEqual(digest(self.fwd), launcher)
+        self.assertRegex(self.menu("0\n"), r"1\) 面板\s+2\) 节点\s+test")
+
+    def test_fwd_conflicts_keep_local_menus(self):
+        self.panel_files()
+        foreign = '#!/bin/bash\ntouch "$HERE/unexpected"\n'
+        self.fwd.write_text(foreign)
+        self.fwd.chmod(0o755)
+        self.assertIn(str(self.managed), self.install(self.panel, ["-port", "8080"]))
+        self.assertEqual(self.fwd.read_text(), foreign)
+        self.install(self.managed, [], answers="0\n")
+        other = self.base / "other"
+        self.fwd.rename(other)
+        self.fwd.symlink_to(other)
+        manager = self.target / "manage.sh"
+        self.assertIn(str(manager), self.install(self.node, CONNECT))
+        self.assertTrue(self.fwd.is_symlink())
+        self.assertEqual(other.read_text(), foreign)
+        self.install(manager, [], answers="0\n")
+        self.fwd.unlink()
+        self.fwd.parent.chmod(0o777)
+        self.assertIn(str(manager), self.install(self.node, UPGRADE))
+        self.assertFalse(self.fwd.exists())
+        self.assertFalse((self.base / "unexpected").exists())
+
+    def test_fwd_refuses_untrusted_managers(self):
+        self.install(self.node, CONNECT)
+        manager = self.target / "manage.sh"
+        self.calls.write_text("")
+        self.urls.write_text("")
+        self.menu("0\n", ok=False, OTHER_OWNER=str(manager))
+        for path in [manager, self.target, self.target.parent]:
+            mode = path.stat().st_mode & 0o777
+            path.chmod(mode | 0o020)
+            self.menu("0\n", ok=False)
+            path.chmod(mode)
+        copy = self.base / "manager-copy"
+        manager.rename(copy)
+        manager.symlink_to(copy)
+        self.menu("0\n", ok=False)
+        manager.unlink()
+        manager.write_text('#!/bin/bash\ntouch "$HERE/unexpected"\n')
+        manager.chmod(0o700)
+        self.menu("0\n", ok=False)
+        original = manager.read_bytes()
+        self.install(self.node, UPGRADE, ok=False)
+        self.assertEqual(manager.read_bytes(), original)
+        self.assertFalse((self.base / "unexpected").exists())
+        self.assert_no_changes()
+
+    def test_fwd_panel_confirmations_and_domain(self):
+        self.panel_files()
+        self.install(self.panel, ["-domain", "admin.test,nodes.test"])
+        database = self.managed.parent / "data/panel.db"
+        database.write_bytes(b"panel-secret")
+        original = self.unit.read_text()
+        self.calls.write_text("")
+        self.assertIn("端口占用", self.menu("5\n0\n"))
+        for answers in ("", "3\n\n0\n", "4\n\n0\n", "6\n5\n\n0\n", "6\n1\nconsole.test\n\n0\n"):
+            self.menu(answers)
+        self.menu("6\n4\n\n0\n", ACTIVE_STATE="inactive")
+        self.assertFalse(list(database.parent.glob("admin-recovery.*")))
+        self.assert_no_changes()
+        self.assertEqual(self.unit.read_text(), original)
+        self.menu("6\n1\nconsole.test\ny\n0\n")
+        self.assertEqual(self.unit.read_text(), original.replace("admin.test,nodes.test", "console.test,nodes.test,admin.test"))
+        self.assertIn("restart fwdpanel", self.calls.read_text())
+        self.assertTrue(database.read_bytes() == b"panel-secret", "地址切换影响了数据库")
+
+    def test_fwd_panel_remove_and_restore(self):
+        self.panel_files()
+        self.install(self.panel, ["-port", "8080"])
+        panel = self.managed.parent / "panel"
+        database = self.managed.parent / "data/panel.db"
+        database.write_bytes(b"panel-secret")
+        before = {path: digest(path) for path in (panel, self.unit, database, self.managed)}
+        self.menu("6\n5\ny\n0\n")
+        self.assertFalse(self.unit.exists())
+        self.assertFalse(panel.exists())
+        self.assertEqual(digest(database), before[database])
+        self.menu("6\n5\ny\n0\n")
+        for path, checksum in before.items():
+            self.assertEqual(digest(path), checksum)
+
+    def stub_node_checks(self):
+        # 检查菜单通过环境传值，不运行真实节点或联网。
+        (self.target / "nodeclient").write_text('''#!/bin/bash
+case "$1" in
+  -version) echo 1.2.3 ;;
+  -check-proxy) [[ $# == 1 && $NYA_PROXY == *secret* ]] ;;
+  -check-address) [[ $# == 1 && $NODE_PANEL_URL == https://new.invalid:8443 ]] ;;
+  *) exit 1 ;;
+esac
+''')
+
+    def test_fwd_node_confirmations_and_proxy(self):
+        self.install(self.node, CONNECT)
+        self.stub_node_checks()
+        env = self.target / "env.sh"
+        env.write_text("export CUSTOM=42\n")
+        self.calls.write_text("")
+        self.urls.write_text("")
+        self.assertIn("监听异常 1", self.menu("5\n0\n"))
+        for answers in ("", "3\n\n0\n", "4\n\n0\n", "9\n1\nother-node\n0\n"):
+            self.menu(answers)
+        self.assert_no_changes()
+        answers = [("请输入编号", "6"), ("请输入编号", "1"), ("粘贴完整代理链接", PROXY, True),
+                   ("输入 1 确认", "1"), ("请输入编号", "0")]
+        self.guided(self.fwd, answers)
+        self.assertIn("restart test.service", self.calls.read_text())
+        saved = env.read_text()
+        self.assertTrue(PROXY in saved, "代理没有保存")
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        (self.base / "fail-restart").touch()
+        self.assertIn("已恢复", self.menu("6\n3\n1\n0\n"))
+        self.assertTrue(env.read_text() == saved, "代理回滚未恢复原文件")
+        self.calls.write_text("")
+        self.menu("6\n3\n1\n0\n", ACTIVE_STATE="inactive")
+        self.assertTrue(PROXY in env.read_text(), "暂停时丢失代理")
+        self.assertTrue("unset NYA_PROXY" in env.read_text(), "暂停后未禁用代理")
+        self.menu("6\n2\n1\n0\n", ACTIVE_STATE="inactive")
+        self.assertTrue(env.read_text() == saved, "启用代理时改动了其他设置")
+        self.menu("6\n4\n1\n0\n", ACTIVE_STATE="inactive")
+        self.assertFalse(PROXY in env.read_text(), "代理清除失败")
+        self.assertNotIn("unset NYA_PROXY", env.read_text())
+        self.assertIn("export CUSTOM=42", env.read_text())
+        custom = env.read_text() + "export NYA_PROXY=http://manual.invalid\n"
+        env.write_text(custom + "unset NYA_PROXY # fwdpanel-managed-proxy\n")
+        self.menu("6\n4\n1\n0\n", ACTIVE_STATE="inactive")
+        self.assertEqual(env.read_text(), custom)
+        self.assertIn("export CUSTOM=42", env.read_text())
+        self.assert_no_changes()
+
+    def test_fwd_node_advanced_options(self):
+        self.install(self.node, [*CONNECT, "-name", "test exit"], TERMINAL="0", NYA_PROXY=PROXY)
+        self.stub_node_checks()
+        self.calls.write_text("")
+        self.urls.write_text("")
+        env, start = self.target / "env.sh", self.target / "start.sh"
+        old_env, old_start = digest(env), digest(start)
+        command = start.read_text().splitlines()[-1]
+
+        def configure(answers):
+            return self.menu(f"8\n{answers}\n0\n", ACTIVE_STATE="inactive")
+
+        configure("1\nhttps://wrong.invalid/path")
+        self.assertEqual(digest(env), old_env)
+        configure("1\nhttps://new.invalid:8443\n1")
+        self.assertTrue("export NODE_PANEL_URL=https://new.invalid:8443" in env.read_text())
+        self.assertEqual((self.target / "panel.url").read_text().strip(), "https://panel.invalid")
+        configure("2\n1")
+        self.assertEqual(digest(env), old_env)
+
+        # 开启在线终端需先确认权限，再确认应用，两步中任意一步取消都不能改动。
+        configure("6\n1\n")
+        configure("6\n1\n1\n")
+        configure("7\n1\n")
+        configure("7\n1\n1\n")
+        self.assertEqual(digest(start), old_start)
+        for answers in ("3\n2\n1", "4\n1\n1", "5\n1\n1", "6\n1\n1\n1"):
+            configure(answers)
+        self.assertTrue("-enable-terminal=true" in start.read_text())
+        configure("7\n1\n1\n1")
+        self.assertIn("-enable-uninstall=true", start.read_text())
+        configure("7\n2\n1")
+        self.assertIn("-enable-uninstall=false", start.read_text())
+        self.assertNotIn("-enable-uninstall=true", start.read_text())
+        configure("3\n4\n1")
+        configure("6\n2\n1")
+        script = start.read_text()
+        self.assertTrue(script.splitlines()[-1].startswith(command + " "), "原参数丢失或改动")
+        for flag in ("recovery-ttl=72h", "enable-restart=true", "enable-upgrade=true", "enable-terminal=false"):
+            self.assertEqual(script.count("-" + flag.split("=")[0] + "="), 1, flag)
+            self.assertTrue("-" + flag in script, flag)
+        self.assert_no_changes()
+
+    def test_remote_capabilities_opt_in(self):
+        self.install(self.node, CONNECT)
+        start = self.target / "start.sh"
+        for capability in ("terminal", "restart", "upgrade", "uninstall"):
+            self.assertNotIn("-enable-" + capability, start.read_text())
+        self.install(self.node, [*CONNECT, "-enable-uninstall"], TERMINAL="1")
+        settings = start.read_text()
+        self.assertIn("-enable-terminal", settings)
+        self.assertIn("-enable-uninstall", settings)
+        self.assertNotIn("-enable-restart", settings)
+        self.assertNotIn("-enable-upgrade", settings)
+        self.install(self.node, UPGRADE)
+        self.assertEqual(start.read_text(), settings)
+
+    def test_fwd_node_remove_only_selected_service(self):
+        self.install(self.node, CONNECT)
+        self.install(self.node, ["-t", "entry-secret", "-u", "https://panel.invalid"], S="z_keep")
+        other = self.base / "opt/z_keep"
+        original = {item: digest(item) for item in other.iterdir()}
+        custom = self.target / "local.conf"
+        custom.write_text("preserve")
+        self.calls.write_text("")
+        self.menu("1\n9\n1\ntest\n0\n", ACTIVE_STATE="inactive")
+        self.assertIn("disable --now test.service", self.calls.read_text())
+        self.assertNotIn("disable --now z_keep.service", self.calls.read_text())
+        self.assertFalse((self.base / "etc/systemd/system/test.service").exists())
+        self.assertTrue((self.base / "etc/systemd/system/z_keep.service").is_file())
+        self.assertEqual(list(self.target.iterdir()), [custom])
+        self.assertEqual(custom.read_text(), "preserve")
+        self.assertEqual({item: digest(item) for item in other.iterdir()}, original)
+
     def test_node_guided_from_copy_and_cancel(self):
-        self.node.write_text(self.node.read_text().replace("</dev/tty", ""))
         options = dict(TERMINAL="0", INSTALL_PROXY=PROXY, EXPECT_PROXY=PROXY, NYA_PROXY=PROXY)
         self.assertIn("已取消", self.guided(self.node, "test\nn\n", CONNECT, **options))
         self.assertFalse(self.target.exists())
@@ -200,7 +483,6 @@ esac''')
         self.assertIn(PROXY, (self.target / "env.sh").read_text())
 
     def test_node_guided_without_args(self):
-        self.node.write_text(self.node.read_text().replace("</dev/tty", ""))
         proxy = "http://user:runtime-secret@proxy.invalid:8888"
         answers = [("服务名 [", "test"), ("设备组类型", "2"), ("面板通信地址", "https://panel.invalid"),
                    ("对接密钥", "test-secret", True), ("安装代理", PROXY, True), ("节点通信代理", proxy, True),
@@ -329,6 +611,9 @@ esac''')
         checksums(folder, "nodeclient", "install.sh", "ARCH")
         self.install(self.node, CONNECT, NO_DOWNLOAD="1", TOOLS="1", NYA_PROXY="socks5h://proxy.invalid:1080",
                      NODE_SHA256_LINUX_AMD64=digest(offline), NODE_SHA256_LINUX_AMD64V3="0" * 64)
+        start = (self.target / "start.sh").read_text()
+        self.assertNotIn("-enable-terminal", start)
+        self.assertNotIn("-enable-uninstall", start)
         unit = self.base / "etc/systemd/system/test.service"
         unit.write_text(unit.read_text() + "# custom\n")
         before = {file: file.read_bytes() for file in [unit, *self.target.iterdir()]}

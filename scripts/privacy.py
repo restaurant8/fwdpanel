@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the actual Git objects being submitted. Never print matched lines or values."""
 import argparse
+import hashlib
 import io
 import ipaddress
 import os
@@ -36,8 +37,10 @@ ADDRESS = re.compile(rb"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 RESULTS = re.compile(r"^## (?:测试情况|(?:本机|本地)?(?:实测结果|对照结果|验收记录)|实测方法和结果|复测记录)\s*$", re.M)
 # Existing public examples and the UDP route lookup destination.
 PUBLIC = {b"1.2.3.4", b"5.6.7.8", b"8.8.8.8"}
-KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\s+[A-Za-z0-9+/]{48}")
+KEY = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\s+(?:[A-Za-z0-9+/]{48}|Proc-Type:\s*4,ENCRYPTED)")
 CREDENTIAL = re.compile(rb"(?i)\b(?:https?|socks5h?|postgres(?:ql)?|mysql)://[^\s:/@\[]+:[^\s/@]+@")
+PROXY_CREDENTIAL = re.compile(rb"(?i)\b(?:ss|trojan|tuic)://(?:[^/@\s'\"`]+@|[a-z0-9+/_=-]{24,})")
+IPV6 = re.compile(rb"(?<![\w:])(?:[a-fA-F0-9]{0,4}:){2,7}[a-fA-F0-9]{0,4}(?![\w:]|\.\d)")
 TOKEN = re.compile(rb"(?:gh[pousr]_[A-Za-z0-9]{32,}|github_pat_[A-Za-z0-9_]{60,}|AKIA[A-Z0-9]{16})")
 
 
@@ -48,7 +51,7 @@ PUBLIC_MAIL = re.compile(rb"(?:.*\.)?example\.(?:org|net|com)|(?:.*\.)?(?:test|e
 def check_text(raw, literals, *, example=False, binary=False, historical=False):
     if any(item in raw for item in literals):
         reject("内容匹配本机私有规则。")
-    if (not binary or any(x in raw for x in (b"/Users/", b"/home/", b"/private/", b":\\\\", b":/Users/"))) and HOME.search(raw):
+    if (not binary or any(x in raw for x in (b"/Users/", b"/home/", b"/private/", b":\\", b":/Users/"))) and HOME.search(raw):
         reject("包含个人目录或本机临时路径。")
     if KEY.search(raw) or TOKEN.search(raw):
         reject("发现凭据特征。")
@@ -64,6 +67,16 @@ def check_text(raw, literals, *, example=False, binary=False, historical=False):
     if not example and any(m.group().split(b"://", 1)[1] not in (b"user:pass@", b"user:password@", "用户:密码@".encode())
                            for m in CREDENTIAL.finditer(raw)):
         reject("请移除带密码的连接地址。")
+    if not example and PROXY_CREDENTIAL.search(raw):
+        reject("请移除带凭据的代理地址。")
+    for addr in IPV6.findall(raw):
+        try:
+            v6 = ipaddress.IPv6Address(addr.decode())
+        except ValueError:
+            continue
+        # 仅保留代码现有的路由探测目标和不可路由网段前缀。
+        if v6.is_global and not v6.is_site_local and addr not in (b"2001:4860:4860::8888", b"2002::", b"64:ff9b::", b"64:ff9b:1::"):
+            reject("请核实公网 IPv6 地址。示例请使用文档保留地址。")
     for addr in ADDRESS.findall(raw):
         try:
             ip = ipaddress.ip_address(addr.decode())
@@ -192,25 +205,47 @@ def scan_source(mode, literals, remote_name=None):
         print("请人工复核" + "、".join(sorted(legacy)) + "。")
 
 
+def verify_checksums(data, expected):
+    found = set()
+    for line in data.splitlines():
+        digest, sep, name = line.partition(b"  ")
+        filename = os.fsdecode(name)
+        if not sep or filename in found or expected.get(filename) != digest:
+            reject("文件校验清单不匹配。")
+        found.add(filename)
+    if found != set(expected):
+        reject("文件校验清单不完整。")
+
+
 def scan_packages(directory, literals):
     allowed = {"install.sh", "install-command.txt", "SHA256SUMS", "sha256sums.txt"}
     packages = {"fwdpanel_linux_amd64.tar.gz", "fwdpanel_linux_arm64.tar.gz"}
     nodes = {"nodeclient_linux_" + arch + ".tar.gz" for arch in ("amd64", "amd64v3", "arm64")}
     entries = {child.name for child in directory.iterdir()}
-    if not packages <= entries or entries - allowed - packages - nodes:
+    if not packages | nodes | {"SHA256SUMS", "install.sh"} <= entries or entries - allowed - packages - nodes:
         reject("发布目录缺少面板包或包含意外文件，请改用干净输出目录。")
     text = []
+    digests = {}
     for name in sorted(entries):
         path = directory / name
         if not path.is_file() or path.is_symlink():
             reject("发布目录包含链接或特殊文件。")
+        if name in packages | nodes | {"install.sh"}:
+            with path.open("rb") as stream:
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+                digests[name] = digest.hexdigest().encode()
         if name in allowed:
             text.append(path.read_bytes())
             continue
         node = name in nodes
         root, executable = ("nodeclient_pkg", "nodeclient") if node else ("fwdpanel", "panel")
         expected = {root + "/" + leaf for leaf in [executable, "install.sh", "SHA256SUMS", "ARCH"]}
-        required = {root + "/" + executable, root + "/install.sh"}
+        if not node:
+            expected.remove(root + "/ARCH")
+        inside = {}
+        manifest = b""
         found = set()
         with tarfile.open(path, "r:gz") as archive:
             for item in archive:
@@ -224,14 +259,22 @@ def scan_packages(directory, literals):
                     reject("请核对归档文件清单和类型。")
                 found.add(item.name)
                 data = archive.extractfile(item).read()
+                if item.name == root + "/SHA256SUMS":
+                    manifest = data
+                else:
+                    inside[item.name.split("/")[-1]] = hashlib.sha256(data).hexdigest().encode()
                 if item.name == root + "/" + executable:
                     if not data.startswith(b"\x7fELF") or b"\0.debug_info\0" in data or b"\0.debug_line\0" in data:
                         reject("请核对二进制格式和调试符号。")
                     check_text(data, literals, binary=True)
                 else:
                     text.append(data)
-        if not required <= found:
+        if found != expected:
             reject("发布包不完整。")
+        verify_checksums(manifest, inside)
+    verify_checksums((directory / "SHA256SUMS").read_bytes(), digests)
+    if "sha256sums.txt" in entries:
+        verify_checksums((directory / "sha256sums.txt").read_bytes(), {k: digests[k] for k in packages})
     for data in text:
         check_text(data, literals)
     gitleaks(b"\n".join(text))
@@ -271,6 +314,8 @@ def main():
     if args.mode == "install":
         install()
     elif args.mode == "message":
+        if not args.path:
+            reject("请指定提交消息文件。")
         data = Path(args.path).read_bytes()
         check_text(data, literals)
         gitleaks(data)

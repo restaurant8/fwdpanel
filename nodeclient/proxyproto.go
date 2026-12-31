@@ -28,7 +28,7 @@ func readPP(r io.Reader) (string, error) {
 	if string(head[:6]) == "PROXY " {
 		// v1: PROXY TCP4 <源IP> <目的IP> <源端口> <目的端口>\r\n，最长 107 字节
 		line, err := readLine(r, 101)
-		if err != nil {
+		if err != nil || !strings.HasSuffix(line, "\r") {
 			return "", errBadPP
 		}
 		f := strings.Fields(strings.TrimSuffix(line, "\r"))
@@ -39,10 +39,12 @@ func readPP(r io.Reader) (string, error) {
 			return "", errBadPP
 		}
 		ap, err := netip.ParseAddrPort(joinHostPort(f[1], f[3]))
-		if err != nil {
+		dst, dstErr := netip.ParseAddrPort(joinHostPort(f[2], f[4]))
+		if err != nil || dstErr != nil || ap.Addr().Zone() != "" || dst.Addr().Zone() != "" ||
+			ap.Addr().Is4() != (f[0] == "TCP4") || ap.Addr().Is4() != dst.Addr().Is4() {
 			return "", errBadPP
 		}
-		return ap.String(), nil
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String(), nil
 	}
 	if _, err := io.ReadFull(r, head[6:]); err != nil || !bytes.Equal(head, ppV2Sig) {
 		return "", errBadPP
@@ -62,6 +64,9 @@ func readPP(r io.Reader) (string, error) {
 	if h[0]&0x0f == 0 { // LOCAL：代理自己的健康检查之类
 		return "", nil
 	}
+	if h[0] != 0x21 || h[1]&15 != 1 {
+		return "", errBadPP
+	}
 	switch h[1] >> 4 {
 	case 1: // IPv4
 		if n < 12 {
@@ -74,9 +79,26 @@ func readPP(r io.Reader) (string, error) {
 			return "", errBadPP
 		}
 		ip, _ := netip.AddrFromSlice(body[0:16])
-		return netip.AddrPortFrom(ip, binary.BigEndian.Uint16(body[32:34])).String(), nil
+		return netip.AddrPortFrom(ip.Unmap(), binary.BigEndian.Uint16(body[32:34])).String(), nil
 	}
-	return "", nil
+	return "", errBadPP
+}
+
+func trustedProxy(src string) bool {
+	peer, err := netip.ParseAddrPort(src)
+	if err != nil {
+		return false
+	}
+	ip := peer.Addr().Unmap()
+	if len(env.trustedProxies) == 0 {
+		return ip.IsLoopback()
+	}
+	for _, n := range env.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func joinHostPort(host, port string) string {

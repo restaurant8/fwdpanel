@@ -10,6 +10,7 @@ import { MBPS } from '../../util'
 import { historyLink, timeLabel } from './historyMetrics'
 import { routeLink } from './routeMetrics'
 import { useHistoryRequest } from './useHistory'
+import { usePerformanceMode } from './usePerformanceMode'
 import {
   exitKey, ExitLoad, expiresIn, operationsLink, pressure, readScheduling, scheduleOptions, scheduleParams, schedulingFilters,
   schedulingView, Selection, Snapshot, sourceName, targetName, trendPlot,
@@ -191,9 +192,10 @@ function Loads({ exits, updated, selection }: { exits: ExitLoad[]; updated: numb
 export default function Scheduling() {
   const { token } = theme.useToken()
   const [guide, setGuide] = useState(false)
+  const { intervals } = usePerformanceMode()
   const [auto, setAuto] = useState(true)
   const [params, setParams] = useSearchParams()
-  const { data, error, loading, refresh } = useHistoryRequest('/admin/scheduling', readScheduling, auto, 5000)
+  const { data, error, loading, refresh } = useHistoryRequest('/admin/scheduling', readScheduling, auto, intervals.routes)
   const selection = useMemo(() => schedulingFilters(params), [params])
   const view = useMemo(() => data && schedulingView(data, selection), [data, selection])
   const filtered = !!(selection.source_id || selection.group_id)
@@ -218,7 +220,7 @@ export default function Scheduling() {
         <div className="rh-controls">
           {data && <span className="rh-caption">更新于 {timeLabel(data.updated_at || data.now, false, true)}</span>}
           <label className="rh-inline"><Switch aria-label="自动刷新" checked={auto} size="small"
-            onChange={(on) => { setAuto(on); if (on) void refresh() }} />每 5 秒刷新</label>
+            onChange={(on) => { setAuto(on); if (on) void refresh() }} />每 {intervals.routes / 1000} 秒刷新</label>
           <Button icon={<ReloadOutlined spin={loading} />} disabled={loading} onClick={() => void refresh()}>刷新</Button>
         </div>
       </div>

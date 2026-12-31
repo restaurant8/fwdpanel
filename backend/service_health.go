@@ -8,36 +8,39 @@ import (
 )
 
 type serviceNode struct {
-	HotUpgrade     bool   `json:"hot_upgrade,omitempty"`
-	Draining       int64  `json:"draining,omitempty"`
-	PlanID         uint64 `json:"plan_id"`
-	Arch           string `json:"arch"`
-	UpgradeEnabled bool   `json:"upgrade_enabled"`
-	groupBusy      bool
-	ID             uint          `json:"id"`
-	Name           string        `json:"name"`
-	GroupID        uint          `json:"group_id"`
-	GroupName      string        `json:"group_name"`
-	Type           string        `json:"type"`
-	Version        string        `json:"version"`
-	Online         bool          `json:"online"`
-	Connected      bool          `json:"connected"`
-	LastSeen       int64         `json:"last_seen"`
-	ReportedAt     int64         `json:"reported_at"`
-	Boot           string        `json:"boot"`
-	UptimeSec      int64         `json:"uptime_sec"`
-	SyncAgeSec     int64         `json:"sync_age_sec"`
-	Generation     int64         `json:"generation"`
-	Faults         int           `json:"faults"`
-	Active         int           `json:"active"`
-	RestartEnabled bool          `json:"restart_enabled"`
-	CanRefresh     bool          `json:"can_refresh"`
-	CanRestart     bool          `json:"can_restart"`
-	State          string        `json:"state"`
-	FaultSince     int64         `json:"fault_since"`
-	CooldownUntil  int64         `json:"cooldown_until"`
-	RestartsHour   int           `json:"restarts_hour"`
-	Policy         ServicePolicy `json:"policy"`
+	HotBlock         string `json:"hot_block,omitempty"`
+	UninstallEnabled bool   `json:"uninstall_enabled"`
+	TerminalEnabled  bool   `json:"terminal_enabled"`
+	HotUpgrade       bool   `json:"hot_upgrade,omitempty"`
+	Draining         int64  `json:"draining,omitempty"`
+	PlanID           uint64 `json:"plan_id"`
+	Arch             string `json:"arch"`
+	UpgradeEnabled   bool   `json:"upgrade_enabled"`
+	groupBusy        bool
+	ID               uint          `json:"id"`
+	Name             string        `json:"name"`
+	GroupID          uint          `json:"group_id"`
+	GroupName        string        `json:"group_name"`
+	Type             string        `json:"type"`
+	Version          string        `json:"version"`
+	Online           bool          `json:"online"`
+	Connected        bool          `json:"connected"`
+	LastSeen         int64         `json:"last_seen"`
+	ReportedAt       int64         `json:"reported_at"`
+	Boot             string        `json:"boot"`
+	UptimeSec        int64         `json:"uptime_sec"`
+	SyncAgeSec       int64         `json:"sync_age_sec"`
+	Generation       int64         `json:"generation"`
+	Faults           int           `json:"faults"`
+	Active           int           `json:"active"`
+	RestartEnabled   bool          `json:"restart_enabled"`
+	CanRefresh       bool          `json:"can_refresh"`
+	CanRestart       bool          `json:"can_restart"`
+	State            string        `json:"state"`
+	FaultSince       int64         `json:"fault_since"`
+	CooldownUntil    int64         `json:"cooldown_until"`
+	RestartsHour     int           `json:"restarts_hour"`
+	Policy           ServicePolicy `json:"policy"`
 
 	nc      *nodeConn
 	episode string
@@ -75,6 +78,8 @@ func evaluateService(n Node, group DeviceGroup, p ServicePolicy, nc *nodeConn, h
 	o := nc.service.snapshot()
 	r.nc, r.Boot, r.ReportedAt, r.Generation = nc, o.Boot, o.at, o.Generation
 	r.HotUpgrade, r.Draining = o.HotUpgrade, o.Draining
+	r.TerminalEnabled = getLive(n.ID).Terminal
+	r.HotBlock, r.UninstallEnabled = o.HotBlock, o.UninstallEnabled && nc.serviceName != ""
 	r.Arch, r.UpgradeEnabled, r.groupBusy = o.Arch, o.UpgradeEnabled, h.groupPending
 	if o.Boot == "" {
 		r.State = "unsupported"
@@ -95,7 +100,7 @@ func evaluateService(n Node, group DeviceGroup, p ServicePolicy, nc *nodeConn, h
 		return r
 	}
 	r.CanRefresh = true
-	r.CanRestart = r.RestartEnabled && !h.groupPending && (h.lastRestart == 0 || now-h.lastRestart >= manualRestartGap)
+	r.CanRestart = r.RestartEnabled && r.Draining == 0 && !h.groupPending && (h.lastRestart == 0 || now-h.lastRestart >= manualRestartGap)
 	switch {
 	case r.Faults == 0:
 		r.State = "healthy"

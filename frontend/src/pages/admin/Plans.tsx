@@ -1,6 +1,6 @@
 import { Reorder } from '../../components/Reorder'
 import { useState } from 'react'
-import { App as AntApp, Button, Card, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table } from 'antd'
+import { Alert, App as AntApp, Button, Card, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table } from 'antd'
 import { DeleteOutlined, EditOutlined, FileAddOutlined, UploadOutlined } from '@ant-design/icons'
 import { Plan, planTypeLabel, planTypes, useKV } from '../../api'
 import { copyText, errMsg } from '../../util'
@@ -19,6 +19,7 @@ export default function AdminPlans() {
       await kv.save(plans)
     } catch (e) {
       message.error(errMsg(e))
+      throw e
     }
   }
   const save = () => {
@@ -27,12 +28,13 @@ export default function AdminPlans() {
     const plans = d.id
       ? kv.value.map((p) => (p.id === d.id ? d : p))
       : [{ ...d, id: Math.max(0, ...kv.value.map((p) => p.id)) + 1 }, ...kv.value]
-    persist(plans).then(() => setD(null))
+    persist(plans).then(() => setD(null), () => {})
   }
 
   return (
     <Card title="套餐管理">
-      <Button icon={<FileAddOutlined />} style={{ marginBottom: 14 }} onClick={() => setD(blank)}>添加套餐</Button>
+      {kv.error && <Alert type="error" message={kv.error} />}
+        <Button disabled={!kv.loaded || kv.saving} icon={<FileAddOutlined />} style={{ marginBottom: 14 }} onClick={() => setD(blank)}>添加套餐</Button>
       <Table
         rowKey="id" pagination={false} dataSource={kv.value} loading={!kv.loaded} scroll={{ x: 'max-content' }}
         columns={[
@@ -58,7 +60,7 @@ export default function AdminPlans() {
           },
         ]}
       />
-      <Modal title={d?.id ? '编辑套餐' : '添加套餐'} open={!!d} onOk={save} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
+      <Modal title={d?.id ? '编辑套餐' : '添加套餐'} open={!!d} confirmLoading={kv.saving} onOk={save} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
         {d && (
           <>
             <Field label="名称"><Input value={d.name} onChange={(e) => set({ name: e.target.value })} /></Field>

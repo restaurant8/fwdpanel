@@ -191,7 +191,7 @@ func watchEgress(rules []ruleCfg) {
 	}
 	for i := range rules {
 		r := &rules[i]
-		if r.Out == nil && r.Next == nil && len(r.Targets) > 1 && r.LB == "failover" && r.Proto != "udp" {
+		if !r.PublicOnly && r.Out == nil && r.Next == nil && len(r.Targets) > 1 && r.LB == "failover" && r.Proto != "udp" {
 			for _, a := range r.Targets {
 				if _, ok := direct[a]; !ok && a != "" {
 					direct[a] = nil

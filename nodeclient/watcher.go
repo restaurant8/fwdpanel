@@ -252,7 +252,7 @@ func (v *upgradeWindow) ready(now time.Time) bool {
 
 // 确认替换成功且已把结果交给仍在运行的候选前，保留原文件的硬链接。
 // 新版本已经就绪，提交不再重启，面板看到的启动标识和底层连接均保持不变。
-func (t upgradeTrial) promote(exe string, original, candidate os.FileInfo, commands *os.File) string {
+func (t upgradeTrial) promote(exe string, original, candidate os.FileInfo, commands *os.File, confirm func() bool) string {
 	stage := t.stage(exe)
 	if !sameInstall(exe, original) || !sameInstall(stage, candidate) {
 		return "storage"
@@ -268,9 +268,11 @@ func (t upgradeTrial) promote(exe string, original, candidate os.FileInfo, comma
 		os.Remove(backup)
 		return "commit"
 	}
-	if _, err := commands.WriteString("commit\n"); err != nil {
+	if _, err := commands.WriteString("commit\n"); err != nil || (confirm != nil && !confirm()) {
 		if err := os.Rename(backup, exe); err != nil {
 			log.Printf("自动恢复文件失败，已保留备份 %s: %v", backup, err)
+		} else {
+			t.cleanup(exe)
 		}
 		return "commit"
 	}
@@ -401,7 +403,7 @@ func (t upgradeTrial) supervise(exe, raw string, stop <-chan os.Signal) string {
 				window.first = time.Time{}
 			case "ready":
 				if window.ready(now) {
-					if reason := t.promote(exe, original, candidate, commands); reason != "" {
+					if reason := t.promote(exe, original, candidate, commands, nil); reason != "" {
 						return reason
 					}
 					committed = true

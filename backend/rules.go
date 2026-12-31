@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,25 +72,29 @@ type ruleDTO struct {
 }
 
 type ruleReq struct {
-	Name       string   `json:"name"`
-	InGroupID  uint     `json:"in_group_id"`
-	OutGroupID uint     `json:"out_group_id"`
-	ListenPort int      `json:"listen_port"`
-	Targets    string   `json:"targets"`
-	LB         string   `json:"lb"`
-	Paused     bool     `json:"paused"`
-	AcceptPP   bool     `json:"accept_pp"`
-	SendPP     int      `json:"send_pp"`
-	IPLimit    int      `json:"ip_limit"`
-	ConnLimit  int      `json:"conn_limit"`
-	SpeedLimit int64    `json:"speed_limit"`
-	GroupID    uint     `json:"group_id"`
-	GroupName  string   `json:"group_name,omitempty"`
-	NeedsKey   bool     `json:"requires_tls_key,omitempty"`
-	TLS        *ruleTLS `json:"tls"`
+	Version    *time.Time `json:"expected_updated_at"`
+	Name       string     `json:"name"`
+	InGroupID  uint       `json:"in_group_id"`
+	OutGroupID uint       `json:"out_group_id"`
+	ListenPort int        `json:"listen_port"`
+	Targets    string     `json:"targets"`
+	LB         string     `json:"lb"`
+	Paused     bool       `json:"paused"`
+	AcceptPP   bool       `json:"accept_pp"`
+	SendPP     int        `json:"send_pp"`
+	IPLimit    int        `json:"ip_limit"`
+	ConnLimit  int        `json:"conn_limit"`
+	SpeedLimit int64      `json:"speed_limit"`
+	GroupID    uint       `json:"group_id"`
+	GroupName  string     `json:"group_name,omitempty"`
+	NeedsKey   bool       `json:"requires_tls_key,omitempty"`
+	TLS        *ruleTLS   `json:"tls"`
 }
 
 func normalizeTargets(s string) (string, error) {
+	if len(s) > 8192 {
+		return "", fmt.Errorf("目标地址列表过长")
+	}
 	var out []string
 	for _, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
@@ -97,11 +102,11 @@ func normalizeTargets(s string) (string, error) {
 			continue
 		}
 		host, port, err := net.SplitHostPort(line)
-		if err != nil || host == "" {
-			return "", fmt.Errorf("目标地址格式错误: %s（应为 host:port）", line)
+		if err != nil || host == "" || len(host) > 255 || strings.ContainsAny(host, " /@?#\\\r\n\t") {
+			return "", fmt.Errorf("目标地址格式错误，应为 host:port")
 		}
 		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
-			return "", fmt.Errorf("目标端口错误: %s", line)
+			return "", fmt.Errorf("目标端口错误")
 		}
 		out = append(out, line)
 	}
@@ -114,18 +119,17 @@ func normalizeTargets(s string) (string, error) {
 	return strings.Join(out, "\n"), nil
 }
 
-func portTaken(inGroup uint, port int, exceptID uint) bool {
+func portTaken(tx *gorm.DB, inGroup uint, port int, exceptID uint) bool {
 	var n int64
-	db.Model(&Rule{}).Where("in_group_id = ? AND listen_port = ? AND id <> ?", inGroup, port, exceptID).Count(&n)
-	return n > 0
+	return tx.Model(&Rule{}).Where("in_group_id = ? AND listen_port = ? AND id <> ?", inGroup, port, exceptID).Count(&n).Error != nil || n > 0
 }
 
-func randomPort(in *DeviceGroup) (int, error) {
+func randomPort(tx *gorm.DB, in *DeviceGroup) (int, error) {
 	spans, _ := parsePortRange(in.PortRange)
 	for i := 0; i < 200 && len(spans) > 0; i++ {
 		sp := spans[rand.IntN(len(spans))]
 		p := sp.lo + rand.IntN(sp.hi-sp.lo+1)
-		if !portTaken(in.ID, p, 0) {
+		if !portTaken(tx, in.ID, p, 0) {
 			return p, nil
 		}
 	}
@@ -135,7 +139,7 @@ func randomPort(in *DeviceGroup) (int, error) {
 const unsupportedTLSMessage = "旧版或无效 TLS 配置已停用，请改为独立 TLS 入站或删除这条规则"
 
 // applyRuleReq 校验请求并写入 rule（不保存）。
-func applyRuleReq(r *Rule, req *ruleReq) error {
+func applyRuleReq(tx *gorm.DB, owner *User, r *Rule, req *ruleReq) error {
 	if r.TLSUnsupported && (req.TLS == nil || req.TLS.Mode != tlsStandalone) {
 		return fmt.Errorf("%s", unsupportedTLSMessage)
 	}
@@ -147,40 +151,47 @@ func applyRuleReq(r *Rule, req *ruleReq) error {
 		return fmt.Errorf("规则名称需为 1-64 个字符")
 	}
 	var in DeviceGroup
-	if db.First(&in, "id = ? AND type = ?", req.InGroupID, GroupIn).Error != nil {
+	if lockRow(tx).First(&in, "id = ? AND type = ?", req.InGroupID, GroupIn).Error != nil {
 		return fmt.Errorf("入口设备组不存在")
 	}
-	var owner User
-	if db.First(&owner, r.UserID).Error != nil {
-		return fmt.Errorf("规则所属用户不存在")
-	}
+	var path []*DeviceGroup
 	var out *DeviceGroup
 	if req.OutGroupID != 0 {
 		out = &DeviceGroup{}
-		if db.First(out, "id = ? AND type IN ?", req.OutGroupID, []string{GroupOut, GroupChain}).Error != nil {
+		if lockRow(tx).First(out, "id = ? AND type IN ?", req.OutGroupID, []string{GroupOut, GroupChain}).Error != nil {
 			return fmt.Errorf("出口设备组不存在")
 		}
-		if outPath(out, loadGroup) == nil {
+		path = outPath(out, func(id uint) *DeviceGroup {
+			var g DeviceGroup
+			if lockRow(tx).First(&g, id).Error != nil {
+				return nil
+			}
+			return &g
+		})
+		if path == nil {
 			return fmt.Errorf("链式出口「%s」的下一跳没有配置完整", out.Name)
 		}
 	}
-	if err := checkRulePerm(&owner, &in, out); err != nil {
+	if err := checkRulePath(owner, &in, out, path); err != nil {
 		return err
 	}
 	if req.SpeedLimit < 0 || req.IPLimit < 0 || req.ConnLimit < 0 {
 		return fmt.Errorf("限制不能为负数")
 	}
-	if err := checkRuleTLS(req.TLS, &in, &owner); err != nil {
+	if err := checkRuleTLS(req.TLS, &in, owner); err != nil {
 		return err
 	}
 	if req.SendPP < 0 || req.SendPP > 3 {
 		return fmt.Errorf("不支持的 Proxy Protocol 模式")
 	}
-	if req.GroupID != 0 && db.First(&RuleGroup{}, "id = ? AND user_id = ?", req.GroupID, r.UserID).Error != nil {
+	if req.GroupID != 0 && lockRow(tx).First(&RuleGroup{}, "id = ? AND user_id = ?", req.GroupID, r.UserID).Error != nil {
 		return fmt.Errorf("规则分组不存在")
 	}
 	targets, err := normalizeTargets(req.Targets)
 	if err != nil {
+		return err
+	}
+	if err := checkTargetPolicy(tx, owner, r, targets); err != nil {
 		return err
 	}
 	if req.LB == "" {
@@ -194,7 +205,7 @@ func applyRuleReq(r *Rule, req *ruleReq) error {
 		// 更新时保持原端口（同组内），新建或换组时随机分配
 		if r.ID != 0 && r.InGroupID == req.InGroupID {
 			port = r.ListenPort
-		} else if port, err = randomPort(&in); err != nil {
+		} else if port, err = randomPort(tx, &in); err != nil {
 			return err
 		}
 	}
@@ -208,7 +219,7 @@ func applyRuleReq(r *Rule, req *ruleReq) error {
 		}
 		return fmt.Errorf("端口 %d 不在入口允许的范围内（%s）", port, pr)
 	}
-	if portTaken(req.InGroupID, port, r.ID) {
+	if (r.ID == 0 || r.InGroupID != req.InGroupID || r.ListenPort != port) && portTaken(tx, req.InGroupID, port, r.ID) {
 		return fmt.Errorf("端口 %d 在该入口组已被占用", port)
 	}
 	r.Name, r.InGroupID, r.OutGroupID = req.Name, req.InGroupID, req.OutGroupID
@@ -223,12 +234,14 @@ func applyRuleReq(r *Rule, req *ruleReq) error {
 	return nil
 }
 
-func checkQuota(u *User, adding int) error {
+func checkQuota(tx *gorm.DB, u *User, adding int) error {
 	if u.MaxRules <= 0 {
 		return nil
 	}
 	var n int64
-	db.Model(&Rule{}).Where("user_id = ?", u.ID).Count(&n)
+	if tx.Model(&Rule{}).Where("user_id = ?", u.ID).Count(&n).Error != nil {
+		return fmt.Errorf("暂时无法验证规则配额")
+	}
 	if int(n)+adding > u.MaxRules {
 		return fmt.Errorf("规则数量超出限制（最多 %d 条）", u.MaxRules)
 	}
@@ -237,23 +250,30 @@ func checkQuota(u *User, adding int) error {
 
 func handleListRules(c *gin.Context) {
 	u := me(c)
+	all := u.Admin && c.Query("all") == "1"
 	q := db.Order("id desc")
-	if !(u.Admin && c.Query("all") == "1") {
-		q = q.Where("user_id = ?", u.ID)
+	groups := db.Select("id", "name", "user_id")
+	names := map[uint]string{u.ID: u.Username}
+	if !all {
+		q = q.Where("user_id=?", u.ID)
+		groups = groups.Where("user_id=?", u.ID)
+	} else {
+		var users []User
+		if dbFail(c, db.Select("id", "username").Find(&users).Error) {
+			return
+		}
+		for _, x := range users {
+			names[x.ID] = x.Username
+		}
 	}
 	var rules []Rule
-	q.Find(&rules)
-	names := map[uint]string{}
-	var users []User
-	db.Select("id", "username").Find(&users)
-	for _, x := range users {
-		names[x.ID] = x.Username
-	}
 	var categories []RuleGroup
-	groupNames := map[uint]string{}
-	db.Find(&categories)
+	if dbFail(c, q.Find(&rules).Error) || dbFail(c, groups.Find(&categories).Error) {
+		return
+	}
+	groupNames := map[[2]uint]string{}
 	for _, g := range categories {
-		groupNames[g.ID] = g.Name
+		groupNames[[2]uint{g.UserID, g.ID}] = g.Name
 	}
 	out := make([]ruleDTO, 0, len(rules))
 	for _, r := range rules {
@@ -263,28 +283,20 @@ func handleListRules(c *gin.Context) {
 		} else if r.Paused {
 			st, msg = "paused", ""
 		}
-		out = append(out, ruleDTO{r, names[r.UserID], st, msg, groupNames[r.GroupID]})
+		out = append(out, ruleDTO{r, names[r.UserID], st, msg, groupNames[[2]uint{r.UserID, r.GroupID}]})
 	}
 	c.JSON(200, out)
 }
 
 func handleCreateRule(c *gin.Context) {
 	var req ruleReq
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 256<<10)
 	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
+		fail(c, 400, "请求格式错误或内容过大")
 		return
 	}
-	u := me(c)
-	if err := checkQuota(u, 1); err != nil {
-		fail(c, 400, err.Error())
-		return
-	}
-	r := Rule{UserID: u.ID}
-	if err := applyRuleReq(&r, &req); err != nil {
-		fail(c, 400, err.Error())
-		return
-	}
-	if dbFail(c, db.Create(&r).Error) {
+	r := Rule{UserID: me(c).ID}
+	if writeFailed(c, saveRule(c, &r, &req, ""), "用户不存在") {
 		return
 	}
 	nudgeAll()
@@ -294,7 +306,7 @@ func handleCreateRule(c *gin.Context) {
 // loadOwnRule 读取规则并检查归属（管理员可操作所有规则）。
 func loadOwnRule(c *gin.Context) *Rule {
 	var r Rule
-	if db.First(&r, c.Param("id")).Error != nil {
+	if db.First(&r, "id=?", c.Param("id")).Error != nil {
 		fail(c, 404, "规则不存在")
 		return nil
 	}
@@ -311,15 +323,12 @@ func handleUpdateRule(c *gin.Context) {
 		return
 	}
 	var req ruleReq
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 256<<10)
 	if c.ShouldBindJSON(&req) != nil {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	if err := applyRuleReq(r, &req); err != nil {
-		fail(c, 400, err.Error())
-		return
-	}
-	if dbFail(c, db.Save(r).Error) {
+	if writeFailed(c, saveRule(c, r, &req, ""), "规则不存在") {
 		return
 	}
 	clearRuleStatus(r.ID)
@@ -332,7 +341,9 @@ func handleDeleteRule(c *gin.Context) {
 	if r == nil {
 		return
 	}
-	db.Delete(r)
+	if writeFailed(c, deleteRule(c, r), "规则不存在") {
+		return
+	}
 	clearRuleStatus(r.ID)
 	nudgeAll()
 	c.JSON(200, gin.H{"ok": true})
@@ -430,37 +441,6 @@ func importFields(line string, settings bool) (batchFields, error) {
 	return fields, nil
 }
 
-func saveImportedRule(r *Rule, name string) error {
-	return db.Transaction(func(tx *gorm.DB) error {
-		if name != "" {
-			group := RuleGroup{UserID: r.UserID, Name: name}
-			if err := tx.Where("user_id=? AND name=?", r.UserID, name).FirstOrCreate(&group).Error; err != nil {
-				return err
-			}
-			r.GroupID = group.ID
-		}
-		if r.ID == 0 {
-			return tx.Create(r).Error
-		}
-		// 更新配置时保留并发写入的流量统计，禁止 Save 的缺行插入行为。
-		result := tx.Model(&Rule{}).Where("id=? AND user_id=? AND in_group_id=? AND listen_port=?", r.ID, r.UserID, r.InGroupID, r.ListenPort).
-			Select("Name", "OutGroupID", "Targets", "LB", "Paused", "SpeedLimit", "GroupID", "AcceptPP", "SendPP", "IPLimit", "ConnLimit", "TLSConfig").Updates(r)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			var n int64
-			if err := tx.Model(&Rule{}).Where("id=? AND user_id=?", r.ID, r.UserID).Count(&n).Error; err != nil {
-				return err
-			}
-			if n == 0 {
-				return fmt.Errorf("规则已被删除")
-			}
-		}
-		return nil
-	})
-}
-
 // handleBatchRules 支持导出的 JSON 数组、每行一个 JSON 对象和旧版 # 分隔格式。
 func handleBatchRules(c *gin.Context) {
 	var req struct {
@@ -471,8 +451,18 @@ func handleBatchRules(c *gin.Context) {
 		Defaults   json.RawMessage   `json:"defaults"`
 		Rules      []json.RawMessage `json:"rules"`
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20)
 	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
+		fail(c, 400, "请求格式错误或超过 4 MiB")
+		return
+	}
+	lines := strings.TrimSpace(strings.TrimPrefix(req.Lines, "\uFEFF"))
+	count := len(req.Rules)
+	if lines != "" {
+		count += strings.Count(lines, "\n") + 1
+	}
+	if count > 1000 || len(req.Defaults) > 32<<10 || count*len(req.Defaults) > 4<<20 {
+		fail(c, 400, "一次最多导入 1000 条，统一设置展开后不能超过 4 MiB")
 		return
 	}
 	u := me(c)
@@ -517,7 +507,7 @@ func handleBatchRules(c *gin.Context) {
 			}
 			rr.InGroupID, rr.ListenPort = r.InGroupID, r.ListenPort
 		} else {
-			if err := checkQuota(u, 1); err != nil {
+			if err := checkQuota(db, u, 1); err != nil {
 				errs = append(errs, location+": "+err.Error())
 				return false
 			}
@@ -537,10 +527,8 @@ func handleBatchRules(c *gin.Context) {
 		if rr.GroupName != "" {
 			rr.GroupID = 0
 		} // 跨实例按当前用户名下的分组名称匹配
-		if err := applyRuleReq(&r, &rr); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", location, err.Error()))
-		} else if err := saveImportedRule(&r, rr.GroupName); err != nil {
-			errs = append(errs, fmt.Sprintf("%s保存失败: %s", location, err.Error()))
+		if err := saveRule(c, &r, &rr, rr.GroupName); err != nil {
+			errs = append(errs, location+": "+ruleWriteMessage(err))
 		} else {
 			if updating {
 				updated++
@@ -552,6 +540,10 @@ func handleBatchRules(c *gin.Context) {
 		return true
 	}
 	add := func(line, location string) bool {
+		if len(line) > 256<<10 || c.Request.Context().Err() != nil {
+			errs = append(errs, location+": 单条规则过大或导入已中断")
+			return false
+		}
 		fields, err := importFields(line, false)
 		if err != nil {
 			errs = append(errs, location+": "+err.Error())
@@ -575,7 +567,7 @@ func handleBatchRules(c *gin.Context) {
 		}
 	}
 	if more {
-		for i, line := range strings.Split(strings.TrimPrefix(req.Lines, "\uFEFF"), "\n") {
+		for i, line := range strings.Split(lines, "\n") {
 			if s := strings.TrimSpace(line); s != "" && !add(s, fmt.Sprintf("第 %d 行", i+1)) {
 				break
 			}
@@ -619,19 +611,27 @@ func handleBatchAction(c *gin.Context) {
 	errs := []string{}
 	for _, id := range req.IDs {
 		var r Rule
-		if db.First(&r, id).Error != nil || (r.UserID != u.ID && !u.Admin) {
+		if db.First(&r, "id=?", id).Error != nil || (r.UserID != u.ID && !u.Admin) {
 			errs = append(errs, fmt.Sprintf("规则 #%d 不存在", id))
 			continue
 		}
 		rr := currentSettings(&r)
 		switch req.Action {
 		case "delete":
-			db.Delete(&r)
+			if err := deleteRule(c, &r); err != nil {
+				errs = append(errs, ruleWriteMessage(err))
+				continue
+			}
 			clearRuleStatus(r.ID)
 			done++
 			continue
 		case "reset_traffic":
-			db.Model(&r).UpdateColumn("traffic_used", 0)
+			if err := ruleTransaction(c, r.UserID, func(tx *gorm.DB) error {
+				return tx.Model(&r).Where("user_id=?", r.UserID).UpdateColumn("traffic_used", 0).Error
+			}); err != nil {
+				errs = append(errs, "清空流量失败")
+				continue
+			}
 			done++
 			continue
 		case "pause":
@@ -678,12 +678,8 @@ func handleBatchAction(c *gin.Context) {
 			fail(c, 400, "不支持的操作")
 			return
 		}
-		if err := applyRuleReq(&r, &rr); err != nil {
-			errs = append(errs, fmt.Sprintf("规则「%s」: %s", r.Name, err.Error()))
-			continue
-		}
-		if err := db.Save(&r).Error; err != nil {
-			errs = append(errs, "保存失败: "+err.Error())
+		if err := saveRule(c, &r, &rr, ""); err != nil {
+			errs = append(errs, fmt.Sprintf("规则「%s」: %s", r.Name, ruleWriteMessage(err)))
 			continue
 		}
 		clearRuleStatus(r.ID)
@@ -721,7 +717,16 @@ func handleSaveRuleGroup(c *gin.Context) {
 		return
 	}
 	g.Name = req.Name
-	if dbFail(c, db.Save(&g).Error) {
+	err := sessionTransaction(c, func(tx *gorm.DB) error {
+		if err := lockRow(tx).Select("id").First(&User{}, g.UserID).Error; err != nil {
+			return err
+		}
+		if g.ID == 0 {
+			return tx.Create(&g).Error
+		}
+		return tx.Model(&g).Where("user_id=?", g.UserID).Update("name", g.Name).Error
+	})
+	if writeFailed(c, err, "分组不存在") {
 		return
 	}
 	c.JSON(200, g)
@@ -734,7 +739,17 @@ func handleDeleteRuleGroup(c *gin.Context) {
 		return
 	}
 	// 组内规则回到未分组
-	db.Model(&Rule{}).Where("group_id = ?", g.ID).Update("group_id", 0)
-	db.Delete(&g)
+	err := sessionTransaction(c, func(tx *gorm.DB) error {
+		if err := lockRow(tx).Select("id").First(&User{}, g.UserID).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&Rule{}).Where("group_id = ? AND user_id=?", g.ID, g.UserID).Update("group_id", 0).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id=?", g.UserID).Delete(&g).Error
+	})
+	if writeFailed(c, err, "分组不存在") {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }

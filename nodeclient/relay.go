@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -101,9 +102,73 @@ var (
 	relayBuffers      = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 )
 
+// 普通中继只检查速率开关。首次限速才创建可取消的上下文，不让不限速连接
+// 在规则共享的取消表上注册、争锁。两个读写方向各自缓存这个上下文。
+type relayState struct {
+	sync.WaitGroup
+	mu          sync.Mutex
+	parent, ctx context.Context
+	cancel      context.CancelFunc
+	stopped     bool
+}
+
+func (s *relayState) waitContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(s.parent)
+		if s.stopped {
+			s.cancel()
+		}
+	}
+	return s.ctx
+}
+func (s *relayState) stop() {
+	s.mu.Lock()
+	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Unlock()
+}
+
+// 低速时分段发送，避免整块等待数十秒才发现对端关闭。
+func limitedWrite(ctx context.Context, dst net.Conn, rule uint, lims []*limPair, up bool, buf []byte) bool {
+	for len(buf) > 0 {
+		n := len(buf)
+		for _, l := range lims {
+			if b := l.dir(up); b.enabled.Load() {
+				n = min(n, int(b.step.Load()))
+			}
+		}
+		for _, l := range lims {
+			if !l.dir(up).waitUntil(ctx, n) {
+				return false
+			}
+		}
+		wrote, err := dst.Write(buf[:n])
+		if wrote > 0 {
+			addTraffic(rule, int64(wrote))
+		}
+		if err != nil || wrote != n {
+			return false
+		}
+		buf = buf[wrote:]
+	}
+	return true
+}
+
 // 正常 EOF 只关闭写方向，以便请求发完后还能接收完整响应。
 // 写失败、重置等硬错误必须唤醒另一侧，包括 Close 仅为半关闭的复用流。
 func relayPipe(dst, src net.Conn, rule uint, lims []*limPair, up bool) {
+	state := &relayState{parent: context.Background()}
+	relayPipeContext(state, dst, src, rule, lims, up)
+	if state.cancel != nil {
+		state.cancel()
+	}
+}
+func relayPipeContext(state *relayState, dst, src net.Conn, rule uint, lims []*limPair, up bool) {
+	var ctx context.Context
 	// 上下行独立按需扩容，空闲和小报文方向无需一直占用大缓冲。
 	pool := &relaySmallBuffers
 	storage := pool.Get()
@@ -112,15 +177,28 @@ func relayPipe(dst, src net.Conn, rule uint, lims []*limPair, up bool) {
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
+			limited := false
 			for _, l := range lims {
-				l.dir(up).wait(n)
+				if l.dir(up).enabled.Load() {
+					limited = true
+					break
+				}
 			}
-			wrote, writeErr := dst.Write(buf[:n])
-			if wrote > 0 {
-				addTraffic(rule, int64(wrote))
-			}
-			if writeErr != nil || wrote != n {
-				break
+			if limited {
+				if ctx == nil {
+					ctx = state.waitContext()
+				}
+				if !limitedWrite(ctx, dst, rule, lims, up, buf[:n]) {
+					break
+				}
+			} else {
+				wrote, writeErr := dst.Write(buf[:n])
+				if wrote > 0 {
+					addTraffic(rule, int64(wrote))
+				}
+				if writeErr != nil || wrote != n {
+					break
+				}
 			}
 		}
 		if err == io.EOF {
@@ -143,19 +221,26 @@ func relayPipe(dst, src net.Conn, rule uint, lims []*limPair, up bool) {
 			buf = storage.(*[32 << 10]byte)[:]
 		}
 	}
+	state.stop()
 	dst.SetReadDeadline(time.Now())
 	src.Close()
 	dst.Close()
 }
 
-// 链式出口中间一跳转交 UDP 流量时使用 UDP 计数。
+// TCP 连接计数包含两个转发方向的整个生命周期。
 func relayCounted(client, up net.Conn, rule uint, lims []*limPair, counter *atomic.Int64) {
+	relayContext(context.Background(), client, up, rule, lims, counter)
+}
+func relayContext(parent context.Context, client, up net.Conn, rule uint, lims []*limPair, counter *atomic.Int64) {
 	startSession(counter)
 	defer counter.Add(-1)
-	var wg sync.WaitGroup
-	wg.Go(func() { relayPipe(up, client, rule, lims, true) })
-	relayPipe(client, up, rule, lims, false)
-	wg.Wait()
+	state := &relayState{parent: parent}
+	state.Go(func() { relayPipeContext(state, up, client, rule, lims, true) })
+	relayPipeContext(state, client, up, rule, lims, false)
+	state.Wait()
+	if state.cancel != nil {
+		state.cancel()
+	}
 	client.Close()
 	up.Close()
 }

@@ -146,7 +146,7 @@ const pageSize = 15
 
 export default function RouteHealth() {
   const { token } = theme.useToken()
-  const { snapshot, now, error, loading, auto, setAuto, refresh } = useRouteSnapshot()
+  const { snapshot, now, error, loading, auto, setAuto, refresh, interval } = useRouteSnapshot()
   const [params, setParams] = useSearchParams()
   const filters = routeFilters(params)
   const [page, setPage] = useState(1)
@@ -174,7 +174,7 @@ export default function RouteHealth() {
             {snapshot && <span className="rh-caption">更新于 {formatTime(snapshot.now)}</span>}
             <label className="rh-inline">
               <Switch aria-label="自动刷新" checked={auto} size="small" onChange={(on) => { setAuto(on); if (on) void refresh() }} />
-              每 5 秒刷新
+              每 {interval / 1000} 秒刷新
             </label>
             <Button icon={<ReloadOutlined spin={loading} />} disabled={loading} onClick={() => void refresh()}>刷新</Button>
           </div>

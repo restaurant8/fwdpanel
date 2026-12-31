@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -47,7 +48,7 @@ func editRollout(tx *gorm.DB, id uint64, now int64, fn func(*gorm.DB, *RolloutPl
 }
 
 func controlRollout(tx *gorm.DB, u *User, id uint64, action string, now int64) (RolloutPlan, error) {
-	return editRollout(tx, id, now, func(t *gorm.DB, p *RolloutPlan) error {
+	plan, err := editRollout(tx, id, now, func(t *gorm.DB, p *RolloutPlan) error {
 		nodes, _, err := visibleHistoryNodes(t, u)
 		if err != nil {
 			return err
@@ -77,6 +78,8 @@ func controlRollout(tx *gorm.DB, u *User, id uint64, action string, now int64) (
 		}
 		return nil
 	})
+	rolloutWake.afterCommit(err)
+	return plan, err
 }
 
 // settle 的返回值指明当前能否准备下一批。任一失败都阻止后继，即便操作员同时取消或暂停。
@@ -95,7 +98,9 @@ func (p *RolloutPlan) settle(now int64) bool {
 	switch {
 	case p.State == "cancelling" || failed:
 		why := "管理员取消未执行的任务"
-		if failed {
+		if strings.HasPrefix(p.Message, rolloutScopeLost) {
+			why = rolloutScopeLost
+		} else if failed {
 			why = "前序任务未通过，已停止后续批次"
 		}
 		for i := range p.Items {
@@ -108,7 +113,7 @@ func (p *RolloutPlan) settle(now int64) bool {
 		} else if failed {
 			p.State, p.Message = "failed", "计划未通过，请核对各节点结果和回滚状态"
 		} else {
-			p.State, p.Message = "cancelled", "已取消未发送的任务"
+			p.State, p.Message = "cancelled", why
 		}
 	case !remaining && !busy:
 		p.State, p.Message = "succeeded", "全部节点已确认完成"
@@ -336,25 +341,37 @@ func (item *RolloutItem) reconcile(t *gorm.DB, p *RolloutPlan, now int64) error 
 }
 
 func deliverUpgrade(tx *gorm.DB, nc *nodeConn, item RolloutItem, spec upgradeSpec) {
-	now := time.Now().Unix()
-	o := nc.service.snapshot()
-	if getNodeConnection(item.NodeID) != nc || nc.groupID != item.GroupID || !o.fresh(now) || now-item.StartedAt > 10 || o.Boot != item.Boot || !o.UpgradeEnabled || o.Faults != 0 || o.Draining != 0 || spec.Hot && !o.HotUpgrade || !spec.Hot && o.Active != 0 || o.Arch != item.Arch {
+	m := ctlMsg{T: "rollout", SID: item.Request, Boot: item.Boot, Upgrade: &spec}
+	attempted, writeErr := nc.sendWhen(m, func() bool {
+		tx, cancel := dispatchDB(tx)
+		defer cancel()
+		if !rolloutCanSend(tx, item.PlanID, item.NodeID, item.Request, 0) {
+			return false
+		}
+		now := time.Now().Unix()
+		o := nc.service.snapshot()
+		return getNodeConnection(item.NodeID) == nc && nc.groupID == item.GroupID && o.fresh(now) && now-item.StartedAt <= 10 &&
+			o.Boot == item.Boot && o.UpgradeEnabled && o.Faults == 0 && o.Draining == 0 && o.Arch == item.Arch &&
+			(spec.Hot && o.HotUpgrade || !spec.Hot && o.Active == 0)
+	})
+	if !attempted {
+		now := time.Now().Unix()
 		serviceMu.Lock()
-		err := tx.Model(&RolloutItem{}).Where("id=? AND request=? AND state=?", item.ID, item.Request, "sent").Updates(map[string]any{"state": "failed", "message": "派发前进程、连接或会话状态变化，已停止升级", "finished_at": now}).Error
+		err := tx.Model(&RolloutItem{}).Where("id=? AND request=? AND state=?", item.ID, item.Request, "sent").Updates(map[string]any{"state": "failed", "message": "派发前授权、管理范围或节点状态变化，已停止升级", "finished_at": now}).Error
 		serviceMu.Unlock()
 		if err != nil {
 			log.Printf("记录节点 #%d 取消派发失败: %v", item.NodeID, err)
 		}
 		return
 	}
-	if err := nc.send(ctlMsg{T: "rollout", SID: item.Request, Boot: item.Boot, Upgrade: &spec}); err != nil {
+	if writeErr != nil {
 		log.Printf("节点 #%d 升级指令发送结果不确定，等待回执", item.NodeID)
 	}
 }
 
 func stepRollout(tx *gorm.DB, id uint64, now int64) ([]func(), error) {
 	var sends []func()
-	_, err := editRollout(tx, id, now, func(t *gorm.DB, p *RolloutPlan) error {
+	plan, err := editRollout(tx, id, now, func(t *gorm.DB, p *RolloutPlan) error {
 		if !slices.Contains(openPlans, p.State) {
 			return nil
 		}
@@ -365,17 +382,14 @@ func stepRollout(tx *gorm.DB, id uint64, now int64) ([]func(), error) {
 				}
 			}
 		}
-		if p.State == "paused" {
-			// 隐藏或移走任意目标后整份计划不可见，暂停中的计划也必须释放其余预约。
-			nodes, _, err := visibleHistoryNodes(t, &User{Admin: true})
+		if p.State == "running" || p.State == "paused" {
+			// 已完成、正在执行、尚未执行的节点共同组成原审批范围。
+			valid, err := rolloutScope(t, p, now)
 			if err != nil {
 				return err
 			}
-			for _, item := range p.Items {
-				if n, ok := nodes[item.NodeID]; !ok || n.GroupID != item.GroupID {
-					p.State = "cancelling"
-					break
-				}
+			if !valid {
+				p.State, p.Message = "cancelling", rolloutScopeLost
 			}
 		}
 		if !p.settle(now) {
@@ -402,6 +416,7 @@ func stepRollout(tx *gorm.DB, id uint64, now int64) ([]func(), error) {
 				if err != nil {
 					return err
 				}
+				d.planID = p.ID
 				item.JobID, item.Deadline = d.job.ID, d.job.Deadline
 				sends = append(sends, func() { d.deliver(tx) })
 			}
@@ -409,6 +424,9 @@ func stepRollout(tx *gorm.DB, id uint64, now int64) ([]func(), error) {
 		p.Message = fmt.Sprintf("正在执行第 %d 批", batch[0].Batch)
 		return nil
 	})
+	if len(sends) > 0 && plan.Action != "upgrade" {
+		serviceWake.afterCommit(err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -438,8 +456,11 @@ func rolloutLoop(tx *gorm.DB) {
 			prune = now.Add(time.Hour)
 		}
 		var ids []uint64
+		interval := time.Second
 		if err := tx.Model(&RolloutPlan{}).Where("state IN ?", openPlans).Order("id").Pluck("id", &ids).Error; err != nil {
 			log.Printf("查询节点计划失败: %v", err)
+		} else if len(ids) == 0 && lightMode() {
+			interval = maintenanceIdleInterval
 		} else {
 			for _, id := range ids {
 				sends, err := stepRollout(tx, id, time.Now().Unix())
@@ -452,6 +473,6 @@ func rolloutLoop(tx *gorm.DB) {
 				}
 			}
 		}
-		time.Sleep(time.Second)
+		rolloutWake.wait(interval)
 	}
 }

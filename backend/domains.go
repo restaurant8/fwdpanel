@@ -83,8 +83,12 @@ func (d panelDomains) manager(cache autocert.Cache) *autocert.Manager {
 // 对 TLS 握手（含已缓存证书和 ACME 的 TLS-ALPN 挑战）以及每一次 HTTP
 // 请求分别限制域名。旧域名从列表移除后，已有的证书不能使它继续提供服务。
 func (d panelDomains) restrictTLS(cfg *tls.Config) *tls.Config {
+	return restrictPanelTLS(cfg, func() panelDomains { return d })
+}
+
+func restrictPanelTLS(cfg *tls.Config, current func() panelDomains) *tls.Config {
 	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		if !slices.Contains(d, strings.ToLower(hello.ServerName)) {
+		if !slices.Contains(current(), strings.ToLower(hello.ServerName)) {
 			return nil, errors.New("未配置此面板 TLS 域名")
 		}
 		return nil, nil
@@ -120,6 +124,10 @@ func (d panelDomains) manualTLS(certFile, keyFile string) (*tls.Config, error) {
 // autocert 的 HTTP 跳转不会自行检查 HostPolicy。先验证 Host，再让它处理
 // 挑战或同域 HTTPS 跳转；不采用客户端提供的转发头、外部主机或端口。
 func (d panelDomains) guard(next http.Handler) http.Handler {
+	return guardPanelHosts(next, func() panelDomains { return d })
+}
+
+func guardPanelHosts(next http.Handler, current func() panelDomains) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, port, hasPort := strings.Cut(r.Host, ":")
 		host = strings.ToLower(host)
@@ -130,7 +138,7 @@ func (d panelDomains) guard(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if !slices.Contains(d, host) {
+		if !slices.Contains(current(), host) {
 			http.Error(w, "未配置此面板域名", http.StatusMisdirectedRequest)
 			return
 		}

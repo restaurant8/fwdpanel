@@ -12,21 +12,23 @@ import (
 // 管理能力来自已认证的控制连接，不根据节点版本或终端权限猜测。
 // Boot 是单次进程启动标识。Receipt 是重启后新进程继承的任务回执，不发给浏览器。
 type serviceReport struct {
-	HotUpgrade     bool   `json:"hot_upgrade,omitempty"`
-	Draining       int64  `json:"draining,omitempty"`
-	Arch           string `json:"arch,omitempty"`
-	UpgradeEnabled bool   `json:"upgrade_enabled,omitempty"`
-	UpgradeID      string `json:"upgrade_id,omitempty"`
-	UpgradeState   string `json:"upgrade_state,omitempty"`
-	UpgradeReason  string `json:"upgrade_reason,omitempty"`
-	Boot           string `json:"boot"`
-	Receipt        string `json:"receipt,omitempty"`
-	UptimeSec      int64  `json:"uptime_sec"`
-	SyncAgeSec     int64  `json:"sync_age_sec"`
-	Generation     int64  `json:"generation"`
-	Faults         int    `json:"faults"`
-	Active         int    `json:"active"`
-	RestartEnabled bool   `json:"restart_enabled"`
+	UninstallEnabled bool   `json:"uninstall_enabled,omitempty"`
+	HotBlock         string `json:"hot_block,omitempty"`
+	HotUpgrade       bool   `json:"hot_upgrade,omitempty"`
+	Draining         int64  `json:"draining,omitempty"`
+	Arch             string `json:"arch,omitempty"`
+	UpgradeEnabled   bool   `json:"upgrade_enabled,omitempty"`
+	UpgradeID        string `json:"upgrade_id,omitempty"`
+	UpgradeState     string `json:"upgrade_state,omitempty"`
+	UpgradeReason    string `json:"upgrade_reason,omitempty"`
+	Boot             string `json:"boot"`
+	Receipt          string `json:"receipt,omitempty"`
+	UptimeSec        int64  `json:"uptime_sec"`
+	SyncAgeSec       int64  `json:"sync_age_sec"`
+	Generation       int64  `json:"generation"`
+	Faults           int    `json:"faults"`
+	Active           int    `json:"active"`
+	RestartEnabled   bool   `json:"restart_enabled"`
 }
 
 var serviceToken = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -38,7 +40,7 @@ const (
 )
 
 func (r serviceReport) valid() bool {
-	return len(r.Arch) <= 32 && len(r.UpgradeState) <= 32 && len(r.UpgradeReason) <= 80 &&
+	return len(r.HotBlock) <= 240 && len(r.Arch) <= 32 && len(r.UpgradeState) <= 32 && len(r.UpgradeReason) <= 80 &&
 		(r.UpgradeID == "" || serviceToken.MatchString(r.UpgradeID)) && serviceToken.MatchString(r.Boot) && (r.Receipt == "" || serviceToken.MatchString(r.Receipt)) &&
 		r.UptimeSec >= 0 && r.UptimeSec <= 1<<40 && r.SyncAgeSec >= 0 && r.SyncAgeSec <= 1<<40 &&
 		r.Generation >= 0 && r.Generation <= 1<<52 && r.Faults >= 0 && r.Faults <= 1<<24 &&

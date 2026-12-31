@@ -36,7 +36,7 @@ func servicePair(t *testing.T, restart bool) (*control, func() ctlMsg) {
 	}
 	ws := <-peer
 	t.Cleanup(func() { client.Close(); ws.Close() })
-	c := &control{ws: client, in: newIngress(), nudge: make(chan struct{}, 1)}
+	c := &control{url: server.URL, ws: client, in: newIngress(), nudge: make(chan struct{}, 1)}
 	c.service = newService(c.in, &egress{}, restart)
 	c.service.synced()
 	read := func() ctlMsg {

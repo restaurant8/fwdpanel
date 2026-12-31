@@ -215,5 +215,18 @@ func trackIncidents(tx *gorm.DB, now time.Time, nodes []Node, routes map[uint]*r
 }
 
 func pruneIncidents(tx *gorm.DB, cutoff time.Time) error {
-	return tx.Where("ended_at > 0 AND ended_at < ?", cutoff.Unix()).Delete(&Incident{}).Error
+	cond := "(ended_at > 0 AND ended_at < ?) OR (ended_at = 0 AND stale = ? AND last_seen_at < ?)"
+	args := []any{cutoff.Unix(), true, cutoff.Unix()}
+	for {
+		var ids []uint64
+		if err := tx.Model(&Incident{}).Where(cond, args...).Limit(400).Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := tx.Where(cond, args...).Delete(&Incident{}, ids).Error; err != nil {
+			return err
+		}
+	}
 }

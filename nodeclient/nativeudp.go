@@ -35,6 +35,10 @@ func (e *egress) setUDPLocked(port int, key string) {
 	if e.udp != nil && (port < 0 || e.udpPort == port) && e.udpKey == key {
 		return
 	}
+	if e.udpCancel != nil {
+		e.udpCancel()
+		e.udpCancel = nil
+	}
 	if e.udp != nil {
 		e.udp.Close()
 		e.udp = nil
@@ -44,39 +48,65 @@ func (e *egress) setUDPLocked(port int, key string) {
 	if port == 0 || key == "" {
 		return
 	}
-	ln, err := dtls.ListenWithOptions("udp", &net.UDPAddr{IP: net.ParseIP(tunnelBindHost()), Port: max(port, 0)},
+	listener, err := listenNative(&net.UDPAddr{IP: net.ParseIP(tunnelBindHost()), Port: max(port, 0)})
+	if err != nil {
+		log.Printf("UDP 隧道端口 %d 不可用，保留 TCP 承载: %v", port, err)
+		return
+	}
+	ln, err := dtls.NewListenerWithOptions(listener,
 		dtls.WithPSK(datagramKey(key)), dtls.WithPSKIdentityHint([]byte("fwdpanel")),
 		dtls.WithFlightInterval(udpSetupInterval), dtls.WithSupportedProtocols(udpSetupALPN),
 		dtls.WithCipherSuites(dtls.TLS_PSK_WITH_AES_128_GCM_SHA256))
 	if err != nil {
+		listener.Close()
 		log.Printf("UDP 隧道端口 %d 不可用，保留 TCP 承载: %v", port, err)
 		return
 	}
 	e.udp, e.udpPort, e.udpKey = ln, ln.Addr().(*net.UDPAddr).Port, key
 	log.Printf("出口 UDP 监听端口 %d", e.udpPort)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.udpCancel = cancel
 	go func() {
 		defer e.lostBinding("udp", ln)
-		// 限制同时进行的握手数，完成握手后释放名额。
-		slots := make(chan struct{}, 64)
+		defer cancel()
+		setup := make(chan struct{}, handshakeLimit)
+		var delay time.Duration
 		for {
-			c, err := ln.Accept()
+			raw, err := ln.Accept()
 			if err != nil {
+				if retryListen(err, &delay) {
+					continue
+				}
 				return
 			}
-			select {
-			case slots <- struct{}{}:
-				go func() {
-					binding, err := e.acceptDatagram(c.(*dtls.Conn), key)
-					<-slots
-					if err != nil {
-						c.Close()
-						return
-					}
-					relayUDP(binding.tunnel, binding.up, binding.rule, false)
-				}()
-			default:
-				c.Close()
-			}
+			delay = 0
+			c := raw.(*dtls.Conn)
+			go func() {
+				hs, stop := context.WithTimeout(ctx, 3*time.Second)
+				err := c.HandshakeContext(hs)
+				stop()
+				if err != nil || !listener.authenticated(c.RemoteAddr()) {
+					c.Close()
+					return
+				}
+				select {
+				case setup <- struct{}{}:
+				default:
+					c.Close()
+					return
+				}
+				interrupt := context.AfterFunc(ctx, func() { c.Close() })
+				binding, err := e.acceptDatagram(ctx, c, key)
+				interrupt()
+				<-setup
+				if err != nil {
+					c.Close()
+					return
+				}
+				defer udpResources.release(binding.user, binding.rule)
+				defer e.releaseFlow(binding.rule, binding.flow)
+				relayDatagrams(binding.flow.tun, binding.flow.up, binding.rule, false, udpIdle, binding.pp, false)
+			}()
 		}
 	}()
 }
@@ -87,16 +117,12 @@ type udpHello struct {
 }
 
 type datagramBinding struct {
-	tunnel, up net.Conn
-	rule       uint
+	flow       *egressFlow
+	user, rule uint
+	pp         bool
 }
 
-func (e *egress) acceptDatagram(c *dtls.Conn, key string) (datagramBinding, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	defer cancel()
-	if err := c.HandshakeContext(ctx); err != nil {
-		return datagramBinding{}, err
-	}
+func (e *egress) acceptDatagram(ctx context.Context, c *dtls.Conn, key string) (datagramBinding, error) {
 	retry, err := negotiatedUDPSetup(c)
 	if err != nil {
 		return datagramBinding{}, err
@@ -140,11 +166,32 @@ func (e *egress) acceptDatagram(c *dtls.Conn, key string) (datagramBinding, erro
 		c.Write([]byte("DENY"))
 		return datagramBinding{}, errors.New("目标未获授权")
 	}
-	up, err := dialOut("udp", h.Target, dialTimeout)
+	if !udpResources.acquire(rule.user, h.Rule) {
+		c.Write([]byte("DENY"))
+		return datagramBinding{}, errors.New("UDP 资源不足")
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			udpResources.release(rule.user, h.Rule)
+		}
+	}()
+	up, err := dialRuleTarget(ctx, "udp", h.Target, rule.publicOnly)
 	if err != nil {
 		c.Write([]byte("ERR"))
 		return datagramBinding{}, err
 	}
+	flow := &egressFlow{tun: tunnel, up: up, target: h.Target, native: true}
+	if !e.registerFlow(cfg, h.Rule, flow) {
+		up.Close()
+		c.Write([]byte("DENY"))
+		return datagramBinding{}, errors.New("UDP 授权已变更")
+	}
+	defer func() {
+		if !ok {
+			e.releaseFlow(h.Rule, flow)
+		}
+	}()
 	if _, err = c.Write([]byte(ack)); err != nil {
 		up.Close()
 		return datagramBinding{}, err
@@ -153,7 +200,8 @@ func (e *egress) acceptDatagram(c *dtls.Conn, key string) (datagramBinding, erro
 		up.Close()
 		return datagramBinding{}, err
 	}
-	return datagramBinding{tunnel: tunnel, up: up, rule: h.Rule}, nil
+	ok = true
+	return datagramBinding{flow: flow, user: rule.user, rule: h.Rule, pp: rule.sendPP == 3}, nil
 }
 
 func datagramAddress(ctx context.Context, addr string) (*net.UDPAddr, error) {

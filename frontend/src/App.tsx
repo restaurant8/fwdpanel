@@ -7,7 +7,7 @@ import {
   SettingOutlined, ShoppingOutlined, SunFilled, TagOutlined, HistoryOutlined, BgColorsOutlined, ControlOutlined,
   UnorderedListOutlined, UserOutlined, DesktopOutlined, AimOutlined, NotificationOutlined, CloudServerOutlined, LineChartOutlined,
 } from '@ant-design/icons'
-import { api, getToken, setToken, Site, User } from './api'
+import { api, getToken, TOKEN_KEY, setToken, Site, User } from './api'
 import Login from './pages/Login'
 import Home from './pages/Home'
 import UserInfo from './pages/UserInfo'
@@ -45,11 +45,18 @@ export const useAuth = () => useContext(AppCtx)
 
 const defaultSite: Site = { title: '转发面板', allow_register: false, notice: '', version: '', node_version: '', allow_user_egress: false, tg_enabled: false, register_policy: 1 }
 
+function pref(key: string) {
+  try { return sessionStorage.getItem(key) } catch { return null }
+}
+function savePref(key: string, value: string) {
+  try { sessionStorage.setItem(key, value) } catch { /* 存储被禁用时继续使用当前主题 */ }
+}
+
 export default function App() {
   const [user, setUser] = useState<User | null>(null)
   const [site, setSite] = useState<Site>(defaultSite)
   const [loading, setLoading] = useState(!!getToken())
-  const [dark, setDark] = useState(() => sessionStorage.getItem('panel_dark') == null ? window.matchMedia('(prefers-color-scheme: dark)').matches : sessionStorage.getItem('panel_dark') === '1')
+  const [dark, setDark] = useState(() => pref('panel_dark') == null ? window.matchMedia('(prefers-color-scheme: dark)').matches : pref('panel_dark') === '1')
   const loc = useLocation()
 
   const reload = useCallback(async () => {
@@ -63,6 +70,13 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    const changed = (e: StorageEvent) => {
+      if (e.key === TOKEN_KEY || e.key === null) window.location.reload()
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [])
+  useEffect(() => {
     reload().finally(() => setLoading(false))
   }, [reload])
   useEffect(() => {
@@ -70,16 +84,16 @@ export default function App() {
   }, [site.title])
   useEffect(() => {
     document.body.classList.toggle('dark', dark)
-    sessionStorage.setItem('panel_dark', dark ? '1' : '0')
+    savePref('panel_dark', dark ? '1' : '0')
   }, [dark])
 
-  const [choice, setChoice] = useState(sessionStorage.getItem('panel_theme'))
+  const [choice, setChoice] = useState(pref('panel_theme'))
   const policy = site.theme_policy ?? 0
   const glass = policy === 1 || (policy >= 2 && (choice ? choice === 'glass' : policy === 3))
   const changeTheme = () => {
     const value = glass ? 'classic' : 'glass'
     setChoice(value)
-    sessionStorage.setItem('panel_theme', value)
+    savePref('panel_theme', value)
   }
   useEffect(() => {
     const bg = (input?: string) => {

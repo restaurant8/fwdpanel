@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
-	"strings"
+
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	haSchema = 1 // Bump when changing the HA business schema or its write fence.
+	haSchema = 2 // Bump when changing the HA business schema or its write fence.
 	haTTL    = 6 * time.Second
 	haSafety = 3 * time.Second
 )
@@ -30,7 +30,7 @@ var haName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 // Each process gets a fresh owner, including restarts with the same public name.
 // Election has a separate pool so a slow business query cannot starve renewals.
 func openHA(dsn, id string) (*gorm.DB, *panelHA, error) {
-	if !haName.MatchString(id) || !strings.HasPrefix(dsn, "postgres://") {
+	if !haName.MatchString(id) || !isPostgres(dsn) {
 		return nil, nil, errors.New("高可用模式要求 PostgreSQL 可写库和独立的 ha-id（1 至 63 位，首位字母或数字，可含 . _ -）")
 	}
 	cfg, err := pgx.ParseConfig(postgresDSN(dsn))
@@ -64,6 +64,10 @@ func openHA(dsn, id string) (*gorm.DB, *panelHA, error) {
 	}
 	elector := stdlib.OpenDB(*cfg)
 	elector.SetMaxOpenConns(2)
+	elector.SetConnMaxLifetime(45 * time.Second)
+	elector.SetConnMaxIdleTime(15 * time.Second)
+	pool.SetConnMaxLifetime(5 * time.Minute)
+	pool.SetConnMaxIdleTime(time.Minute)
 	return g, &panelHA{id: id, owner: owner, elector: elector}, nil
 }
 
@@ -92,6 +96,12 @@ func prepareHA(g *gorm.DB, dataDir string) (ed25519.PrivateKey, error) {
 			var schema int
 			if err = tx.Raw("SELECT schema_version FROM fwdpanel_ha_lease WHERE slot=1").Row().Scan(&schema); err != nil {
 				return err
+			}
+			if schema == 1 {
+				if err = migrateHA1(tx); err != nil {
+					return err
+				}
+				schema = haSchema
 			}
 			if schema != haSchema {
 				return errors.New("高可用数据库版本不匹配，请先按版本说明迁移")
@@ -227,18 +237,18 @@ func (h *panelHA) tick(ctx context.Context, active bool) (haTerm, error) {
 	if active {
 		err = tx.QueryRowContext(ctx, `UPDATE fwdpanel_ha_lease SET last_beat=clock_timestamp(),
             expires_at=clock_timestamp()+$2*interval '1 second'
-            WHERE slot=1 AND owner=$1 AND expires_at>clock_timestamp() RETURNING term`, h.owner, ttl).Scan(&term.number)
+            WHERE slot=1 AND schema_version=$3 AND owner=$1 AND expires_at>clock_timestamp() RETURNING term`, h.owner, ttl, haSchema).Scan(&term.number)
 		if errors.Is(err, sql.ErrNoRows) {
 			return haTerm{}, errLostLease
 		}
 	} else {
 		err = tx.QueryRowContext(ctx, `WITH old AS (
             SELECT slot,last_beat FROM fwdpanel_ha_lease
-            WHERE slot=1 AND expires_at<=clock_timestamp() FOR UPDATE SKIP LOCKED)
+            WHERE slot=1 AND schema_version=$4 AND expires_at<=clock_timestamp() FOR UPDATE SKIP LOCKED)
             UPDATE fwdpanel_ha_lease l SET owner=$1,leader=$2,term=term+1,
             elected_at=clock_timestamp(),last_beat=clock_timestamp(),expires_at=clock_timestamp()+$3*interval '1 second'
             FROM old WHERE old.slot=l.slot RETURNING l.term,old.last_beat,l.elected_at`,
-			h.owner, h.id, ttl).Scan(&term.number, &term.lastBeat, &term.epoch)
+			h.owner, h.id, ttl, haSchema).Scan(&term.number, &term.lastBeat, &term.epoch)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
@@ -250,4 +260,52 @@ func (h *panelHA) tick(ctx context.Context, active bool) (haTerm, error) {
 		return haTerm{}, err
 	}
 	return term, nil
+}
+
+func (h *panelHA) discardReadOnly(err error) {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "25006" {
+		return
+	}
+	h.elector.SetMaxIdleConns(0)
+	h.elector.SetMaxIdleConns(2)
+}
+
+// 只允许在旧副本全部停机且租约过期后升级。新增表的围栏与版本号同事务提交。
+func migrateHA1(tx *gorm.DB) error {
+	var inactive bool
+	if err := tx.Raw(`SELECT expires_at <= clock_timestamp() AND NOT EXISTS (
+ SELECT 1 FROM fwdpanel_ha_members WHERE last_seen > clock_timestamp() - interval '6 seconds')
+ FROM fwdpanel_ha_lease WHERE slot=1 AND schema_version=1 FOR UPDATE`).Row().Scan(&inactive); err != nil {
+		return err
+	}
+	if !inactive {
+		return errors.New("升级高可用数据库前请停掉全部旧面板，等待租约过期后重试")
+	}
+	if err := tx.AutoMigrate(&TrafficArchive{}, &NodeRegistration{}); err != nil {
+		return err
+	}
+	for _, name := range []string{"traffic_archives", "node_registrations"} {
+		if err := tx.Exec("CREATE TRIGGER fwdpanel_ha_write BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON " + pgx.Identifier{name}.Sanitize() + " FOR EACH STATEMENT EXECUTE FUNCTION fwdpanel_ha_check()").Error; err != nil {
+			return err
+		}
+	}
+	m := tx.Migrator()
+	for _, change := range []struct {
+		model any
+		field string
+	}{
+		{&Rule{}, "PublicOnly"}, {&Order{}, "Hidden"}, {&Order{}, "Currency"},
+		{&RolloutPlan{}, "OperatorID"}, {&RolloutPlan{}, "OperatorKeyHash"},
+	} {
+		if !m.HasColumn(change.model, change.field) {
+			if err := m.AddColumn(change.model, change.field); err != nil {
+				return err
+			}
+		}
+	}
+	if err := verifyHAFences(tx); err != nil {
+		return err
+	}
+	return tx.Exec("UPDATE fwdpanel_ha_lease SET schema_version=? WHERE slot=1", haSchema).Error
 }

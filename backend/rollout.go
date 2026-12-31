@@ -24,21 +24,23 @@ type upgradeSpec struct {
 }
 
 type RolloutPlan struct {
-	ID            uint64        `gorm:"primaryKey" json:"id"`
-	Action        string        `gorm:"size:16" json:"action"`
-	State         string        `gorm:"index;size:16" json:"state"`
-	Operator      string        `gorm:"size:64" json:"operator"`
-	TargetVersion string        `gorm:"size:64" json:"target_version"`
-	BatchSize     int           `json:"batch_size"`
-	IntervalSec   int           `json:"interval_sec"`
-	VerifySec     int           `json:"verify_sec"`
-	WaitSec       int           `json:"wait_sec"`
-	CreatedAt     int64         `gorm:"autoCreateTime:false" json:"created_at"`
-	UpdatedAt     int64         `gorm:"autoUpdateTime:false;index" json:"updated_at"`
-	NextAt        int64         `json:"next_at"`
-	PausedAt      int64         `json:"-"`
-	Message       string        `json:"message"`
-	Items         []RolloutItem `gorm:"-" json:"items"`
+	OperatorID      uint          `json:"-"`
+	OperatorKeyHash string        `gorm:"size:64" json:"-"`
+	ID              uint64        `gorm:"primaryKey" json:"id"`
+	Action          string        `gorm:"size:16" json:"action"`
+	State           string        `gorm:"index;size:16" json:"state"`
+	Operator        string        `gorm:"size:64" json:"operator"`
+	TargetVersion   string        `gorm:"size:64" json:"target_version"`
+	BatchSize       int           `json:"batch_size"`
+	IntervalSec     int           `json:"interval_sec"`
+	VerifySec       int           `json:"verify_sec"`
+	WaitSec         int           `json:"wait_sec"`
+	CreatedAt       int64         `gorm:"autoCreateTime:false" json:"created_at"`
+	UpdatedAt       int64         `gorm:"autoUpdateTime:false;index" json:"updated_at"`
+	NextAt          int64         `json:"next_at"`
+	PausedAt        int64         `json:"-"`
+	Message         string        `json:"message"`
+	Items           []RolloutItem `gorm:"-" json:"items"`
 }
 
 type RolloutItem struct {

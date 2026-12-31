@@ -61,5 +61,9 @@ func (r *TrafficReceipt) claim(tx *gorm.DB) (bool, error) {
 }
 
 func pruneTrafficReceipts(tx *gorm.DB, now time.Time) error {
-	return tx.Where("seen_at < ?", now.Add(-30*24*time.Hour).Unix()).Delete(&TrafficReceipt{}).Error
+	cutoff := now.Add(-30 * 24 * time.Hour).Unix()
+	if err := tx.Where("seen_at < ?", cutoff).Delete(&TrafficReceipt{}).Error; err != nil {
+		return err
+	}
+	return tx.Where("archived_at < ?", cutoff).Delete(&TrafficArchive{}).Error
 }

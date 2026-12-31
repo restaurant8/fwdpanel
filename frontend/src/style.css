@@ -238,6 +238,29 @@ body.dark .probe-uninstall-error { color: #ff8d83; }
   .rules-card .ant-table-cell {padding-inline:8px!important}
 }
 
+.settings-tabs .ant-tabs-tabpane-active { display: flex; flex-direction: column; gap: 14px; }
+.settings-tabs .ant-tabs-nav { margin-bottom: 14px; }
+.settings-tabs .ant-tabs-tab { font-size: 15px; }
+.performance-settings .ant-radio-group {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 284px), 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.performance-settings .ant-alert { margin-bottom: 14px; }
+.performance-settings .ant-radio-wrapper {
+  margin: 0;
+  padding: 14px;
+  border: 1px solid;
+  border-radius: 8px;
+  align-items: flex-start;
+}
+.performance-settings .ant-radio { align-self: flex-start; margin-top: 3px; }
+.performance-settings .ant-radio + span { display: grid; gap: 4px; padding-inline-end: 0; }
+.performance-settings .ant-radio-wrapper:not(.ant-radio-wrapper-disabled):hover { box-shadow: 0 0 0 2px rgb(127 127 127 / 12%); }
+.performance-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+.performance-actions .ant-btn { margin-left: auto; }
+
 .panel-ha .ant-card-body { display: grid; gap: 16px; overflow-wrap: anywhere; }
 .panel-ha .ant-card-body::before, .panel-ha .ant-card-body::after { display: none; }
 .ha-summary, .ha-database { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 24px; }
@@ -251,6 +274,6 @@ body.dark .probe-uninstall-error { color: #ff8d83; }
   .ha-member { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 620px) {
-  .panel-ha .ant-card-body { padding: 16px; }
+  .panel-ha .ant-card-body, .performance-settings .ant-card-body { padding: 16px; }
   .ha-member { padding: 12px; grid-template-columns: 1fr; gap: 4px; }
 }

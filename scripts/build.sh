@@ -26,7 +26,7 @@ write_checksums() {
 }
 
 echo "== 前端"
-(cd frontend && npm install --no-audit --no-fund --silent && npm run build --silent)
+(cd frontend && npm ci --no-audit --no-fund --silent && npm run build --silent)
 mkdir -p backend/webdist
 find backend/webdist -mindepth 1 -maxdepth 1 ! -name README.txt -exec rm -rf {} +
 cp -R frontend/dist/. backend/webdist/

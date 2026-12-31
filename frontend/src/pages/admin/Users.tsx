@@ -15,8 +15,8 @@ import { Field } from '../../components/ui'
 import Rules from '../Rules'
 
 interface Draft {
-  id: number; username: string; enabled: boolean; admin: boolean; allow_device: boolean; group_id: number; used_gib: number; limit_gib: number
-  expire: Dayjs | null; max_rules: number; speed_mbps: number; ip_limit: number; conn_limit: number; balance: number; note: string
+  source: User; id: number; username: string; enabled: boolean; admin: boolean; allow_device: boolean; group_id: number; limit_gib: number
+  expire: Dayjs | null; max_rules: number; speed_mbps: number; ip_limit: number; conn_limit: number; note: string
 }
 const allCols = ['UID', '用户名', '过期时间', '流量', '套餐', '用户组', '最大规则数', '钱包余额', '操作', '备注']
 
@@ -27,6 +27,8 @@ export default function AdminUsers() {
   const plans = useKV<Plan[]>('plans', [])
   const [loading, setLoading] = useState(true)
   const [cols, setCols] = useState<string[]>(allCols)
+  const [adjust, setAdjust] = useState<{ user: User; kind: 'balance' | 'traffic'; value: number | null } | null>(null)
+  const [busy, setBusy] = useState(false)
   const [d, setD] = useState<Draft | null>(null)
   const [adding, setAdding] = useState<string | null>(null)
   const [planOf, setPlanOf] = useState<User | null>(null)
@@ -67,7 +69,7 @@ export default function AdminUsers() {
       content: (
         <>
           <Typography.Paragraph copyable={{ text: pw }} code>{pw}</Typography.Paragraph>
-          密码只显示这一次，请立即保存并转交给用户。
+          密码只显示这一次，请立即安全转交给用户。复制后请及时清理剪贴板。
         </>
       ),
     })
@@ -92,23 +94,61 @@ export default function AdminUsers() {
   }
   const edit = (u: User) =>
     setD({
-      id: u.id, username: u.username, enabled: u.enabled, admin: u.admin, allow_device: !!u.allow_device, group_id: u.group_id,
-      used_gib: +(u.traffic_used / GIB).toFixed(2), limit_gib: +(u.traffic_limit / GIB).toFixed(2),
-      expire: u.expire_at ? dayjs(u.expire_at) : null, max_rules: u.max_rules, speed_mbps: +(u.speed_limit / MBPS).toFixed(2),
-      ip_limit: u.ip_limit, conn_limit: u.conn_limit, balance: u.balance, note: u.note,
+      source: u, id: u.id, username: u.username, enabled: u.enabled, admin: u.admin, allow_device: !!u.allow_device, group_id: u.group_id,
+      limit_gib: u.traffic_limit / GIB,
+      expire: u.expire_at ? dayjs(u.expire_at) : null, max_rules: u.max_rules, speed_mbps: u.speed_limit / MBPS,
+      ip_limit: u.ip_limit, conn_limit: u.conn_limit, note: u.note,
     })
-  const save = () =>
-    d &&
-    run(
-      () =>
-        api('PUT', `/admin/users/${d.id}`, {
-          enabled: d.enabled, admin: d.admin, allow_device: d.allow_device, group_id: d.group_id, traffic_used: Math.round(d.used_gib * GIB),
-          traffic_limit: Math.round(d.limit_gib * GIB), expire_at: d.expire ? d.expire.toISOString() : null,
-          max_rules: d.max_rules, speed_limit: Math.round(d.speed_mbps * MBPS), ip_limit: d.ip_limit,
-          conn_limit: d.conn_limit, balance: d.balance, note: d.note,
-        }).then(() => setD(null)),
-      '保存成功',
+  const save = () => {
+    if (!d || busy) return
+    const u = d.source
+    const draft = {
+      enabled: d.enabled, admin: d.admin, allow_device: d.allow_device, group_id: d.group_id,
+      traffic_limit: Math.round(d.limit_gib * GIB), max_rules: d.max_rules,
+      speed_limit: Math.round(d.speed_mbps * MBPS), ip_limit: d.ip_limit, conn_limit: d.conn_limit, note: d.note,
+    }
+    const changes: Record<string, unknown> = Object.fromEntries(
+      Object.entries(draft).filter(([key, value]) => value !== u[key as keyof User]),
     )
+    if ((d.expire?.valueOf() ?? 0) !== (u.expire_at ? dayjs(u.expire_at).valueOf() : 0)) {
+      changes.expire_at = d.expire?.toISOString() ?? null
+    }
+    if (!Object.keys(changes).length) return setD(null)
+    const submit = async () => {
+      setBusy(true)
+      try {
+        await api('PUT', `/admin/users/${u.id}`, { ...changes, profile_version: u.profile_version })
+        setD(null)
+        message.success('保存成功')
+        await load()
+      } catch (e) { message.error(errMsg(e)) }
+      finally { setBusy(false) }
+    }
+    if (['enabled', 'admin', 'group_id', 'allow_device'].some((key) => key in changes)) {
+      modal.confirm({
+        title: `确认变更 ${u.username} 的权限？`,
+        content: '将使该账号的登录会话、在线终端及探针 API 密钥失效。调整后请用户重新登录，按需重新生成密钥。',
+        okText: '确认变更', cancelText: '取消', okButtonProps: { danger: true }, onOk: submit,
+      })
+    } else void submit()
+  }
+  const adjustValue = async () => {
+    if (!adjust || busy || adjust.value === null) return
+    const { user, kind, value } = adjust
+    const used = Math.round(value * GIB)
+    if (kind === 'traffic' && (!Number.isSafeInteger(used) || !Number.isSafeInteger(user.traffic_used))) {
+      return message.error('流量值超出网页可精确表示的范围')
+    }
+    setBusy(true)
+    try {
+      await api('POST', `/admin/users/${user.id}/adjust`, kind === 'balance'
+        ? { balance: value, expected_balance: user.balance }
+        : { traffic_used: used, expected_traffic_used: user.traffic_used })
+      message.success('已完成调整')
+      setAdjust(null)
+    } catch (e) { message.error(errMsg(e)) }
+    finally { setBusy(false); await load() }
+  }
   const showInvite = async (u: User) => {
     try {
       const r = await api<{ code: string; invited: { id: number; username: string }[]; inviter: string; inviter_id: number }>('GET', `/admin/users/${u.id}/invite`)
@@ -131,7 +171,7 @@ export default function AdminUsers() {
   const clean = (kind: 'users' | 'rules') =>
     modal.confirm({
       title: kind === 'users' ? '清理无效用户' : '清理无效规则',
-      content: kind === 'users' ? '将删除「已过期、且没有任何转发规则」的普通用户。管理员不会被删除。' : '将删除入口或出口设备组已经不存在的转发规则。',
+      content: kind === 'users' ? '将删除已过期、无规则、无余额且无待支付充值的普通用户，同时撤销个人出口、节点登记和登录。保留账务记录，不卸载服务器上的程序。' : '将删除入口或出口设备组已经不存在的转发规则。',
       onOk: () => run(() => api<{ deleted: number }>('POST', '/admin/clean', { kind }).then((r) => message.success(`已清理 ${r.deleted} 项`))),
     })
 
@@ -156,11 +196,13 @@ export default function AdminUsers() {
       render: (_, u) => (
         <Space>
           {btn('管理规则', <PaperClipOutlined />, () => setRulesOf(u))}
-          <Popconfirm title={`重置 ${u.username} 的密码？该用户会被强制下线。`} onConfirm={() => resetPw(u)}>{btn('重置密码', <DisconnectOutlined />)}</Popconfirm>
+          <Popconfirm title={`重置 ${u.username} 的密码？将撤销登录、在线终端及探针 API 密钥。`} onConfirm={() => resetPw(u)}>{btn('重置密码', <DisconnectOutlined />)}</Popconfirm>
           {btn('编辑', <EditOutlined />, () => edit(u))}
+          <Button size="small" onClick={() => setAdjust({ user: u, kind: 'balance', value: null })}>调整余额</Button>
+          <Button size="small" onClick={() => setAdjust({ user: u, kind: 'traffic', value: null })}>调整已用流量</Button>
           {btn('编辑用户套餐', <ShoppingOutlined />, () => { setPlanPick(u.plan_id); setPlanOf(u) })}
           {btn('邀请注册', <RedEnvelopeOutlined />, () => showInvite(u))}
-          <Popconfirm title={`删除用户 ${u.username} 及其全部规则？`} onConfirm={() => run(() => api('DELETE', `/admin/users/${u.id}`))}>{btn('删除', <DeleteOutlined />)}</Popconfirm>
+          <Popconfirm title={`删除用户 ${u.username}、全部规则、个人出口和节点登记？将保留账务记录，不远程卸载。`} onConfirm={() => run(() => api('DELETE', `/admin/users/${u.id}`))}>{btn('删除', <DeleteOutlined />)}</Popconfirm>
         </Space>
       ),
     },
@@ -196,24 +238,38 @@ export default function AdminUsers() {
         <Input prefix={<UserAddOutlined />} placeholder="用户名" value={adding ?? ''} onChange={(e) => setAdding(e.target.value)} autoComplete="off" />
       </Modal>
 
-      <Modal title={d ? `编辑用户 ${d.username} (UID=${d.id})` : ''} open={!!d} onOk={save} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
+      <Modal title={d ? `编辑用户 ${d.username} (UID=${d.id})` : ''} open={!!d} onOk={save} confirmLoading={busy} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
         {d && (
           <>
-            <Field label="允许单端隧道" inline><Switch checked={d.allow_device} onChange={(v) => set({ allow_device: v })} /></Field>
+            <Field label="允许新增个人出口" tip="站点统一开放或管理员身份也可新增。关闭新增权限仍允许管理和使用已有出口，转发须满足账号和入口授权。" inline><Switch checked={d.allow_device} onChange={(v) => set({ allow_device: v })} /></Field>
             <Field label="封禁" inline><Switch checked={!d.enabled} onChange={(v) => set({ enabled: !v })} /></Field>
             <Field label="管理员" inline><Switch checked={d.admin} onChange={(v) => set({ admin: v })} /></Field>
             <Field label="用户组 ID"><InputNumber style={{ width: '100%' }} min={0} precision={0} value={d.group_id} onChange={(v) => set({ group_id: v ?? 0 })} /></Field>
-            <Field label="已用流量"><InputNumber style={{ width: '100%' }} min={0} precision={2} addonAfter="GiB" value={d.used_gib} onChange={(v) => set({ used_gib: v ?? 0 })} /></Field>
+
             <Field label="可用流量"><InputNumber style={{ width: '100%' }} min={0} precision={2} addonAfter="GiB" value={d.limit_gib} onChange={(v) => set({ limit_gib: v ?? 0 })} /></Field>
             <Field label="过期时间"><DatePicker showTime style={{ width: '100%' }} value={d.expire} onChange={(v) => set({ expire: v })} placeholder="留空表示长期有效" /></Field>
             <Field label="最大规则数"><InputNumber style={{ width: '100%' }} min={0} precision={0} value={d.max_rules} onChange={(v) => set({ max_rules: v ?? 0 })} /></Field>
             <Field label="用户限速" tip="0 表示不限。上下行分别计算，每个入口单独计算。"><InputNumber style={{ width: '100%' }} min={0} addonAfter="Mbps" value={d.speed_mbps} onChange={(v) => set({ speed_mbps: v ?? 0 })} /></Field>
             <Field label="用户 IP 限制" tip="同时在线的来源 IP 数，0 表示不限。每个入口单独计算。"><InputNumber style={{ width: '100%' }} min={0} precision={0} value={d.ip_limit} onChange={(v) => set({ ip_limit: v ?? 0 })} /></Field>
             <Field label="用户连接数限制" tip="并发连接数，0 表示不限。每个入口单独计算。"><InputNumber style={{ width: '100%' }} min={0} precision={0} value={d.conn_limit} onChange={(v) => set({ conn_limit: v ?? 0 })} /></Field>
-            <Field label="钱包余额"><InputNumber style={{ width: '100%' }} precision={2} addonAfter="元" value={d.balance} onChange={(v) => set({ balance: v ?? 0 })} /></Field>
+
             <Field label="备注 (仅管理员可见)"><Input.TextArea rows={2} value={d.note} onChange={(e) => set({ note: e.target.value })} /></Field>
           </>
         )}
+      </Modal>
+
+      <Modal title={adjust && `调整 ${adjust.user.username} 的${adjust.kind === 'balance' ? '余额' : '已用流量'}`}
+        open={!!adjust} onCancel={() => setAdjust(null)} confirmLoading={busy} onOk={adjustValue}
+        okButtonProps={{ danger: true, disabled: adjust?.value == null }} okText="确认调整" cancelText="取消" width={416}>
+        {adjust && <>
+          <p>当前值为 {adjust.kind === 'balance' ? adjust.user.balance + ' 元' : fmtTraffic(adjust.user.traffic_used, 0)}。</p>
+          <Field label="调整后数值">
+            <InputNumber style={{ width: '100%' }} precision={adjust.kind === 'balance' ? 2 : 6} min={0}
+              addonAfter={adjust.kind === 'balance' ? '元' : 'GiB'} value={adjust.value}
+              onChange={(value) => setAdjust({ ...adjust, value })} />
+          </Field>
+          <p>{adjust.kind === 'balance' ? '余额变动将记入订单流水。' : '只调整账号已用流量，历史日报及规则统计保持不变。'}如果期间数值有变化，系统将拒绝本次操作。</p>
+        </>}
       </Modal>
 
       <Modal

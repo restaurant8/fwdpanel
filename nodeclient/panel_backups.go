@@ -248,7 +248,7 @@ func provePanel(ctx context.Context, client *http.Client, host, key string, home
 		return errBackupIdentity
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+		if resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500 && resp.StatusCode < 600 {
 			return syncStatus(resp.StatusCode)
 		}
 		return errBackupIdentity

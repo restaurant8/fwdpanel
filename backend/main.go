@@ -24,8 +24,9 @@ import (
 )
 
 var (
-	db            *gorm.DB
-	allowRegister bool
+	db             *gorm.DB
+	allowRegister  bool
+	initialProfile string
 )
 
 func randHex(n int) string {
@@ -63,9 +64,11 @@ func main() {
 	web := flag.String("web", "", "前端目录（留空则使用内嵌的前端页面）")
 	dist := flag.String("dist", "", "节点端安装包目录（留空则使用内嵌的安装包）")
 	domain := flag.String("domain", "", "面板域名，最多 8 个，英文逗号分隔。第一个管理、第二个节点、其余兼容旧地址。默认自动 HTTPS 监听 443/80 并同意 Let's Encrypt 服务条款，指定 tls-cert 和 tls-key 则沿用 listen")
+	flag.StringVar(&initialProfile, "initial-profile", "", "仅空库初始化站点策略，可选 personal 或 multi")
 	flag.BoolVar(&allowRegister, "allow-register", true, "是否允许用户自行注册")
 	offline := flag.Int("offline-node-time", 20, "节点多少秒没有同步判定为离线（最低 20）")
 	retention := flag.Int("offline-node-retention", 86400, "离线节点的记录保留多少秒后自动删除（最低 600，0 表示不删除）")
+	proxyFrom := flag.String("proxy-protocol-from", "", "可信 HAProxy 来源 CIDR，逗号分隔。该来源必须发送 PROXY v2")
 	loginRate := flag.String("login-rate", "5/5", "登录/注册的频率限制，格式 次数/秒数，按来源 IP 计；留空不限制")
 	userRate := flag.String("user-rate", "", "登录后接口的频率限制，格式 次数/秒数，按用户计；默认不限制")
 	flag.StringVar(&updateRepo, "update-repo", updateRepo, "在线升级使用的 GitHub 仓库（用户/仓库）；留空关闭在线升级")
@@ -108,6 +111,9 @@ func main() {
 	}
 	if err := loadPanelConfig(flag.CommandLine, *config); err != nil {
 		log.Fatal(err)
+	}
+	if initialProfile != "" && initialProfile != "personal" && initialProfile != "multi" {
+		log.Fatal("初始模式无效")
 	}
 	if (*cert == "") != (*key == "") {
 		log.Fatal("请成对填写 tls-cert 和 tls-key")
@@ -229,6 +235,9 @@ func main() {
 		trafficWriter = newTrafficQueue(256)
 	}
 	startWorkers := func() {
+		if panelCluster == nil {
+			restorePerformanceMode()
+		}
 		go watchLoop()
 		go monitorLoop(db)
 		go retentionLoop(db)
@@ -257,7 +266,7 @@ func main() {
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), panelCluster.gate)
+	r.Use(gin.Recovery(), limitRequest, panelCluster.gate)
 	for _, probe := range []string{"/livez", "/readyz"} {
 		r.Match([]string{"GET", "HEAD"}, probe, func(c *gin.Context) { c.Status(200) })
 	}
@@ -267,10 +276,11 @@ func main() {
 	// 不信任 X-Forwarded-For，节点 IP 以实际连接地址为准。
 	// 如果面板部署在反向代理之后，请在此填入代理的地址。
 	r.SetTrustedProxies(nil)
+	panelWeb = newPanelWeb(domains, *cert != "", panelCluster != nil)
 	registerRoutes(r.Group("/api/v1"))
 	r.GET("/download/:file", handleDownload)
 	r.HEAD("/download/:file", handleDownload)
-	distFS = pickFS(*dist, embeddedDist, "nodedist")
+	distFS = nodeDistFS(*dist)
 	serveWeb(r, pickFS(*web, embeddedWeb, "webdist"))
 
 	srv := &http.Server{Addr: *listen, Handler: r, ReadHeaderTimeout: 10 * time.Second}
@@ -280,13 +290,19 @@ func main() {
 	}
 	if len(domains) > 0 && *cert == "" {
 		m := domains.manager(autocert.DirCache(filepath.Join(dataDir, "certs")))
-		challenges := domains.guard(m.HTTPHandler(nil))
-		go func() { log.Println(http.ListenAndServe(":80", challenges)) }()
+		m.HostPolicy = panelWeb.checkCertificateHost
+		challenges := guardPanelHosts(m.HTTPHandler(nil), panelWeb.domains)
+		go func() {
+			log.Println((&http.Server{Addr: ":80", Handler: challenges, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+		}()
 		srv.Addr = ":443"
-		srv.Handler = domains.guard(r)
-		srv.TLSConfig = domains.restrictTLS(m.TLSConfig())
+		srv.Handler = guardPanelHosts(r, panelWeb.domains)
+		srv.TLSConfig = restrictPanelTLS(m.TLSConfig(), panelWeb.domains)
 	}
 	ln, err := net.Listen("tcp", srv.Addr)
+	if err == nil {
+		ln, err = useProxyListener(srv, ln, *proxyFrom)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -297,13 +313,20 @@ func main() {
 		log.Printf("面板已启动: %s", ln.Addr())
 		startWorkers()
 	}
-	if srv.TLSConfig != nil {
-		log.Fatal(srv.ServeTLS(ln, "", ""))
+	panelHTTP = srv
+	switch {
+	case srv.TLSConfig != nil:
+		err = srv.ServeTLS(ln, "", "")
+	case *cert != "":
+		err = srv.ServeTLS(ln, *cert, *key)
+	default:
+		err = srv.Serve(ln)
 	}
-	if *cert != "" {
-		log.Fatal(srv.ServeTLS(ln, *cert, *key))
+	if err == http.ErrServerClosed {
+		<-restartComplete
+		return
 	}
-	log.Fatal(srv.Serve(ln))
+	log.Fatal(err)
 }
 
 // 仅在空库中创建初始管理员。显式迁移支持自定义账号并在完成后退出。
@@ -341,6 +364,15 @@ func ensureAdminOn(conn *gorm.DB, dataDir, username string, migrateOnly bool) er
 		}
 		if err := tx.Create(&u).Error; err != nil {
 			return err
+		}
+		if initialProfile != "" {
+			raw := `{"allow_register":false,"public_only":false}`
+			if initialProfile == "multi" {
+				raw = `{"allow_register":true,"public_only":true}`
+			}
+			if err := tx.Where(&KV{Key: "site"}).Attrs(KV{Value: raw}).FirstOrCreate(&KV{}).Error; err != nil {
+				return err
+			}
 		}
 		created = true
 		return nil
@@ -422,10 +454,15 @@ func registerRoutes(api *gin.RouterGroup) {
 
 	a := u.Group("/admin", adminRequired)
 	a.GET("/stats", handleAdminStats)
+	a.GET("/performance", handlePerformanceMode)
+	a.PUT("/performance", handleSetPerformanceMode)
+	a.GET("/panel", handlePanelWeb)
+	a.PUT("/panel/domains", handlePanelWeb)
 	a.GET("/ha", handleAdminHA)
 	a.GET("/users", handleAdminListUsers)
 	a.POST("/users", handleAdminCreateUser)
 	a.PUT("/users/:id", handleAdminUpdateUser)
+	a.POST("/users/:id/adjust", handleAdminAdjustUser)
 	a.DELETE("/users/:id", handleAdminDeleteUser)
 	a.POST("/users/:id/reset", handleAdminResetTraffic)
 	a.POST("/users/:id/password", handleAdminResetPassword)

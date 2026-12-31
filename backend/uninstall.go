@@ -7,7 +7,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
-	"strings"
+
 	"sync"
 	"time"
 
@@ -38,7 +38,7 @@ func uninstallTokenHash(token string) string {
 
 func withoutPendingUninstall(q *gorm.DB) *gorm.DB {
 	pending := db.Model(&NodeUninstall{}).Select("node_id").Where("state = ? AND expires_at > ?", "pending", time.Now())
-	return q.Where("id NOT IN (?)", pending)
+	return q.Where("nodes.id NOT IN (?)", pending)
 }
 
 func reserveUninstall(job *NodeUninstall) (bool, error) {
@@ -90,8 +90,8 @@ func handleAdminUninstallNode(c *gin.Context) {
 		fail(c, 409, "节点不在线，无法下发卸载")
 		return
 	}
-	if nc.serviceName == "" {
-		fail(c, 409, "节点没有上报可卸载的安装服务")
+	if report := nc.service.snapshot(); nc.serviceName == "" || !report.UninstallEnabled || !report.fresh(time.Now().Unix()) || nc.groupID != n.GroupID {
+		fail(c, 409, "节点未授权远程卸载，或授权状态过期。请由服务器所有人在 Linux 菜单中开启")
 		return
 	}
 	if nc.serviceName != req.ServiceName || n.IP != req.IP {
@@ -111,11 +111,39 @@ func handleAdminUninstallNode(c *gin.Context) {
 		fail(c, 409, "这个节点正在执行维护或批量任务")
 		return
 	}
-	if err := nc.send(ctlMsg{T: "uninstall", Token: token, ServiceName: nc.serviceName}); err != nil {
+	attempted, err := nc.sendWhen(ctlMsg{T: "uninstall", Token: token, ServiceName: nc.serviceName}, func() bool {
+		report := nc.service.snapshot()
+		if !report.UninstallEnabled || !report.fresh(time.Now().Unix()) || getNodeConnection(n.ID) != nc {
+			return false
+		}
+		q, cancel := dispatchDB(db.WithContext(c.Request.Context()))
+		defer cancel()
+		return q.Transaction(func(tx *gorm.DB) error {
+			if err := recheckAdmin(tx, c); err != nil {
+				return err
+			}
+			var g DeviceGroup
+			if err := tx.Joins("JOIN nodes ON nodes.group_id=device_groups.id").Where("nodes.id=? AND nodes.ip=? AND device_groups.id=?", n.ID, n.IP, n.GroupID).Take(&g).Error; err != nil {
+				return err
+			}
+			if !statusVisible(&g, me(c)) || nc.credentialHash != uninstallTokenHash(g.Token) {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		}) == nil
+	})
+	if !attempted {
+		if dbFail(c, db.Where("node_id=? AND state=? AND token_hash=?", n.ID, "pending", job.TokenHash).Delete(&NodeUninstall{}).Error) {
+			return
+		}
+		fail(c, 409, "授权或节点状态已变化，已取消卸载")
+		return
+	}
+	if err != nil {
 		// 写连接失败时无法确定节点是否收到了命令，保留任务等结果，避免重复下发。
-		log.Printf("向节点 #%d 下发卸载时连接异常: %v", n.ID, err)
+		log.Printf("向节点 #%d 下发卸载时连接异常", n.ID)
 	} else {
-		log.Printf("管理员 %s 请求卸载节点 #%d (%s)", me(c).Username, n.ID, nc.serviceName)
+		log.Printf("管理员 #%d 请求卸载节点 #%d", me(c).ID, n.ID)
 	}
 	c.JSON(http.StatusAccepted, gin.H{"ok": true})
 }
@@ -157,25 +185,31 @@ func handleNodeUninstallResult(c *gin.Context) {
 	err = db.Transaction(func(tx *gorm.DB) error {
 		job.State = "failed"
 		job.Message = "节点报告卸载失败"
-		if msg := strings.TrimSpace(req.Error); msg != "" {
-			runes := []rune(msg)
-			job.Message = string(runes[:min(len(runes), 500)])
-		}
 		if *req.OK {
 			job.State, job.Message = "done", ""
-			if err := tx.Delete(&Node{}, job.NodeID).Error; err != nil {
+			var n Node
+			if err := tx.First(&n, job.NodeID).Error; err != nil {
+				return err
+			}
+			if err := removeRegistration(tx, &n); err != nil {
 				return err
 			}
 		}
-		return tx.Save(&job).Error
+		q := tx.Model(&NodeUninstall{}).Where("node_id=? AND token_hash=? AND state=? AND expires_at>?", job.NodeID, job.TokenHash, "pending", time.Now()).
+			Updates(map[string]any{"state": job.State, "message": job.Message})
+		if q.Error != nil {
+			return q.Error
+		}
+		if q.RowsAffected != 1 {
+			return writeError{409, "卸载任务已失效"}
+		}
+		return nil
 	})
-	if dbFail(c, err) {
+	if writeFailed(c, err, "节点登记已失效") {
 		return
 	}
 	if *req.OK {
-		liveMu.Lock()
-		delete(live, job.NodeID)
-		liveMu.Unlock()
+		disconnectNode(job.NodeID)
 		nudgeAll()
 	}
 	log.Printf("节点 #%d 卸载结果: %s", job.NodeID, job.State)

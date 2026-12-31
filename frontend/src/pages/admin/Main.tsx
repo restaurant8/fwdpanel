@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
-import { Alert, App as AntApp, Button, Card, Col, Popconfirm, Row, Space, Statistic, Tag } from 'antd'
-import { api } from '../../api'
+import { Alert, Button, Card, Col, Row, Skeleton, Space, Statistic, Typography } from 'antd'
 import { GIB } from '../../util'
+import VersionCard from './VersionCard'
+import { useHistoryRequest } from './useHistory'
+import { usePerformanceMode } from './usePerformanceMode'
 
 interface Rank { name: string; bytes: number }
 interface Stats {
@@ -9,59 +10,6 @@ interface Stats {
   users: number; today_bytes: number; yesterday_bytes: number
   recharge_today: number; recharge_yesterday: number; recharge_month: number; recharge_last_month: number
   user_rank_today: Rank[]; user_rank_yesterday: Rank[]; node_rank_today: Rank[]; node_rank_yesterday: Rank[]
-}
-
-interface UpdateInfo { current: string; latest: string; has_update: boolean; unsupported: string; error?: string; url?: string }
-
-// 面板升级和节点滚动升级单独确认。
-function VersionCard() {
-  const { message } = AntApp.useApp()
-  const [info, setInfo] = useState<UpdateInfo | null>(null)
-  const [busy, setBusy] = useState('')
-  const load = (refresh = false) => {
-    api<UpdateInfo>('GET', '/admin/update' + (refresh ? '?refresh=1' : '')).then(setInfo, () => {})
-  }
-  useEffect(() => load(), [])
-  const upgrade = async () => {
-    setBusy('正在下载并校验新版本...')
-    try {
-      const r = await api<{ version: string }>('POST', '/admin/update')
-      setBusy(`已下载 ${r.version}，面板正在重启...`)
-      // 面板重启只要一两秒；等它带着新版本号回来
-      for (let i = 0; i < 60; i++) {
-        await new Promise((ok) => setTimeout(ok, 1000))
-        const s = await api<{ version: string }>('GET', '/site').catch(() => null)
-        if (s?.version === r.version) {
-          message.success(`面板已升级到 ${r.version}，页面即将刷新`)
-          setTimeout(() => location.reload(), 1500)
-          return
-        }
-      }
-      message.error('面板没有在 1 分钟内恢复，请到服务器上查看: journalctl -u fwdpanel -n 50')
-    } catch (e: any) {
-      message.error(String(e.message || e))
-    }
-    setBusy('')
-  }
-  return (
-    <Card title="版本" style={{ marginBottom: 16 }}>
-      <Space wrap size="middle">
-        <span>当前版本 <Tag color="blue">{info?.current ?? '-'}</Tag></span>
-        {info?.latest && <span>最新版本 <Tag color={info.has_update ? 'red' : 'green'}>{info.latest}</Tag></span>}
-        {info?.has_update && !info.unsupported && (
-          <Popconfirm title={`升级到 ${info.latest}？面板会重启一两秒，转发不受影响，数据和设置都保留。`} onConfirm={upgrade} disabled={!!busy}>
-            <Button type="primary" loading={!!busy}>{busy || '一键升级'}</Button>
-          </Popconfirm>
-        )}
-        {info && !info.has_update && !info.error && info.latest && <span style={{ color: '#888' }}>已是最新版本</span>}
-        <Button onClick={() => load(true)} disabled={!!busy}>检查更新</Button>
-        <Button href="#/admin/rollouts?action=upgrade">节点滚动升级</Button>
-        {info?.url && info.has_update && <a href={info.url} target="_blank" rel="noreferrer">更新说明</a>}
-      </Space>
-      {info?.error && <Alert style={{ marginTop: 12 }} type="warning" showIcon message={`检查更新失败：${info.error}`} />}
-      {info?.has_update && info.unsupported && <Alert style={{ marginTop: 12 }} type="info" showIcon message={info.unsupported} />}
-    </Card>
-  )
 }
 
 const colors = ['#5b8ff9', '#5ad8a6', '#5d7092', '#f6bd16', '#e8684a', '#6dc8ec', '#9270ca', '#ff9d4d', '#269a99', '#ff99c3']
@@ -96,45 +44,60 @@ function RankChart({ rows }: { rows: Rank[] }) {
   )
 }
 
+function readStats(stats: Stats) {
+  const queue = stats?.traffic_queue
+  if (!queue || typeof queue.enabled !== 'boolean'
+    || (queue.enabled && ![queue.active, queue.pending, queue.failed].every(Number.isFinite))
+    || ![stats.users, stats.today_bytes, stats.yesterday_bytes,
+      stats.recharge_today, stats.recharge_yesterday, stats.recharge_month, stats.recharge_last_month].every(Number.isFinite)
+    || ![stats.user_rank_today, stats.user_rank_yesterday, stats.node_rank_today, stats.node_rank_yesterday].every((rows) =>
+      Array.isArray(rows) && rows.every((r) => typeof r?.name === 'string' && Number.isFinite(r?.bytes)))) {
+    throw new Error('统计数据不完整，请刷新重试')
+  }
+  return stats
+}
+
 export default function AdminMain() {
-  const [s, setS] = useState<Stats | null>(null)
-  useEffect(() => {
-    const refresh = () => api<Stats>('GET', '/admin/stats').then(setS).catch(() => {})
-    refresh()
-    const timer = setInterval(refresh, 10000)
-    return () => clearInterval(timer)
-  }, [])
+  const { mode, intervals } = usePerformanceMode()
+  const { data: s, error, loading, refresh } = useHistoryRequest('/admin/stats', readStats, true, intervals.dashboard)
   const stat = (title: string, value: string | number, suffix?: string) => (
     <Col xs={24} md={12}>
       <Card styles={{body:{paddingBlock:23}}}><Statistic title={title} value={value} suffix={suffix} /></Card>
     </Col>
   )
-  const gib = (n?: number) => ((n ?? 0) / GIB).toFixed(2)
-  const chart = (title: string, rows?: Rank[]) => (
+  const gib = (n: number) => (n / GIB).toFixed(2)
+  const chart = (title: string, rows: Rank[]) => (
     <Col xs={24} md={12}>
-      <Card title={title} styles={{body: rows?.length ? undefined : {paddingBlock:14}}}>{s && <RankChart rows={rows ?? []} />}</Card>
+      <Card title={title} styles={{body: rows.length ? undefined : {paddingBlock:14}}}><RankChart rows={rows} /></Card>
     </Col>
   )
   return (
     <>
-      <Card title="数据一览">
-        <Row gutter={[16, 16]}>
-          {stat('今日充值', (s?.recharge_today ?? 0).toFixed(2), 'CNY')}
-          {stat('昨日充值', (s?.recharge_yesterday ?? 0).toFixed(2), 'CNY')}
-          {stat('本月充值', (s?.recharge_month ?? 0).toFixed(2), 'CNY')}
-          {stat('上月充值', (s?.recharge_last_month ?? 0).toFixed(2), 'CNY')}
-          {stat('今日单向流量', gib(s?.today_bytes), 'GiB')}
-          {stat('昨日单向流量', gib(s?.yesterday_bytes), 'GiB')}
-          {stat('总用户', s?.users ?? 0)}
-          {stat('队列情况', !s?.traffic_queue ? '—' : s.traffic_queue.enabled ? `待写入 ${s.traffic_queue.pending} · 处理中 ${s.traffic_queue.active} · 失败 ${s.traffic_queue.failed}` : '同步写入')}
-        </Row>
+      <Card title="数据一览" extra={<Space wrap size={4}>
+        <Typography.Text type="secondary">每 {intervals.dashboard / 1000} 秒刷新</Typography.Text>
+        <Button size="small" type="link" href="#/admin/settings">{!mode ? '运行模式' : mode === 'light' ? '轻量模式' : '高性能模式'}</Button>
+      </Space>}>
+        {error && <Alert showIcon type="error" style={{ marginBottom: 12 }} message={'统计刷新失败 · ' + error}
+          description={s ? '下方保留上一次成功加载的统计。' : '暂时无法显示统计数据。'}
+          action={<Button size="small" onClick={refresh} disabled={loading}>重试</Button>} />}
+        {!s && loading && <Skeleton active />}
+        {s && <Row gutter={[16, 16]}>
+          {stat('今日充值', s.recharge_today.toFixed(2), 'CNY')}
+          {stat('昨日充值', s.recharge_yesterday.toFixed(2), 'CNY')}
+          {stat('本月充值', s.recharge_month.toFixed(2), 'CNY')}
+          {stat('上月充值', s.recharge_last_month.toFixed(2), 'CNY')}
+          {stat('今日单向流量', gib(s.today_bytes), 'GiB')}
+          {stat('昨日单向流量', gib(s.yesterday_bytes), 'GiB')}
+          {stat('总用户', s.users)}
+          {stat('队列情况', s.traffic_queue.enabled ? `待写入 ${s.traffic_queue.pending} · 处理中 ${s.traffic_queue.active} · 失败 ${s.traffic_queue.failed}` : '同步写入')}
+        </Row>}
       </Card>
-      <Row gutter={[16, 16]}>
-        {chart('今日用户流量排行', s?.user_rank_today)}
-        {chart('昨日用户流量排行', s?.user_rank_yesterday)}
-        {chart('今日节点流量排行', s?.node_rank_today)}
-        {chart('昨日节点流量排行', s?.node_rank_yesterday)}
-      </Row>
+      {s && <Row gutter={[16, 16]}>
+        {chart('今日用户流量排行', s.user_rank_today)}
+        {chart('昨日用户流量排行', s.user_rank_yesterday)}
+        {chart('今日节点流量排行', s.node_rank_today)}
+        {chart('昨日节点流量排行', s.node_rank_yesterday)}
+      </Row>}
       <VersionCard />
     </>
   )

@@ -29,6 +29,8 @@ func (cmd serviceCommand) problem(r serviceNode) string {
 		return "节点尚未就绪、上报已过期或已有任务"
 	case cmd.Action == "restart" && !r.RestartEnabled:
 		return "节点未授权远程重启"
+	case cmd.Action == "restart" && r.Draining > 0:
+		return "旧进程仍在排空连接，请等待排空后再重启"
 	case cmd.Action == "restart" && !r.CanRestart:
 		return "同组正在重启或距本节点上次重启不足 30 秒"
 	case cmd.Action == "restart" && r.Active > 0 && !cmd.Force:
@@ -38,8 +40,10 @@ func (cmd serviceCommand) problem(r serviceNode) string {
 }
 
 type serviceDispatch struct {
-	job ServiceJob
-	nc  *nodeConn
+	operatorID uint
+	planID     uint64
+	job        ServiceJob
+	nc         *nodeConn
 }
 
 func reserveService(tx *gorm.DB, r serviceNode, cmd serviceCommand, actor string, auto bool, now int64) (serviceDispatch, error) {
@@ -65,37 +69,47 @@ func reserveService(tx *gorm.DB, r serviceNode, cmd serviceCommand, actor string
 	if err := tx.Create(&j).Error; err != nil {
 		return serviceDispatch{}, err
 	}
-	return serviceDispatch{j, r.nc}, nil
+	return serviceDispatch{job: j, nc: r.nc}, nil
 }
 
 func (d serviceDispatch) deliver(tx *gorm.DB) {
 	j, nc := d.job, d.nc
-	now := time.Now().Unix()
-	o := nc.service.snapshot()
 	auto := j.Source == "auto"
+	m := ctlMsg{T: "service_cmd", SID: j.Request, D: j.Action, Boot: j.Boot, Force: j.Force, Auto: auto}
 	var stop string
-	switch {
-	case getNodeConnection(j.NodeID) != nc || nc.groupID != j.GroupID || o.Boot != j.Boot || !o.fresh(now) || now-j.CreatedAt > 10:
-		stop = "发送前进程或控制连接已变化，任务已取消"
-	case j.Action == "restart" && (!o.RestartEnabled || o.Active > 0 && !j.Force):
-		stop = "发送前重启条件已变化，任务已取消"
-	case auto && (j.Force || j.Episode == "" || o.episode != j.Episode):
-		stop = "原监听故障已结束，取消本次处置"
-	case auto:
-		var count int64
-		err := tx.Model(&ServicePolicy{}).Where("node_id = ? AND group_id = ? AND revision = ? AND enabled = ?", j.NodeID, j.GroupID, j.Revision, true).Count(&count).Error
-		if err != nil || count != 1 {
-			stop = "自愈策略已变化或无法确认，任务已取消"
+	attempted, writeErr := nc.sendWhen(m, func() bool {
+		tx, cancel := dispatchDB(tx)
+		defer cancel()
+		if !d.authorized(tx) {
+			stop = "派发前授权或管理范围已变化，已停止操作"
+			return false
 		}
-	}
-	if stop != "" {
-		if err := finishServiceJob(pendingServiceJob(tx, nc, j.Request, now), "failed", stop, now); err != nil {
+		now := time.Now().Unix()
+		o := nc.service.snapshot()
+		switch {
+		case getNodeConnection(j.NodeID) != nc || nc.groupID != j.GroupID || o.Boot != j.Boot || !o.fresh(now) || now-j.CreatedAt > 10:
+			stop = "发送前进程或控制连接已变化，任务已取消"
+		case j.Action == "restart" && (!o.RestartEnabled || o.Draining > 0 || o.Active > 0 && !j.Force):
+			stop = "发送前重启条件已变化，任务已取消"
+		case auto && (j.Force || j.Episode == "" || o.episode != j.Episode):
+			stop = "原监听故障已结束，取消本次处置"
+		case auto:
+			var count int64
+			err := tx.Model(&ServicePolicy{}).Where("node_id = ? AND group_id = ? AND revision = ? AND enabled = ?", j.NodeID, j.GroupID, j.Revision, true).Count(&count).Error
+			if err != nil || count != 1 {
+				stop = "自愈策略已变化或无法确认，任务已取消"
+			}
+		}
+		return stop == ""
+	})
+	now := time.Now().Unix()
+	if !attempted {
+		if err := finishServiceJob(pendingServiceJob(tx, nc, j.Request, now).Where("state=?", "pending"), "failed", stop, now); err != nil {
 			log.Printf("取消任务 #%d 失败: %v", j.ID, err)
 		}
 		return
 	}
-	m := ctlMsg{T: "service_cmd", SID: j.Request, D: j.Action, Boot: j.Boot, Force: j.Force, Auto: auto}
-	if err := nc.send(m); err != nil {
+	if writeErr != nil {
 		// 可能已写入对端。等待原任务回执，禁止二次投递。
 		q := pendingServiceJob(tx, nc, j.Request, now).Where("state = ?", "pending")
 		if err := finishServiceJob(q, "pending", "控制连接写入异常，等待节点确认", now); err != nil {
@@ -139,6 +153,15 @@ func planServices(tx *gorm.DB, now int64) ([]serviceDispatch, error) {
 	return commands, nil
 }
 
+// 只在确认没有策略和待结算的任务时跳过巡检。过期但还没落为 timeout
+// 的任务也会进入正常巡检；探测失败时保持原有的超时处理和重试间隔。
+func servicesIdle(tx *gorm.DB) bool {
+	var active bool
+	err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM service_policies WHERE enabled = ?)
+		OR EXISTS (SELECT 1 FROM service_jobs WHERE state IN ?)`, true, []string{"pending", "accepted"}).Scan(&active).Error
+	return err == nil && !active
+}
+
 func serviceLoop(tx *gorm.DB) {
 	var prune time.Time
 	for {
@@ -149,13 +172,17 @@ func serviceLoop(tx *gorm.DB) {
 			}
 			prune = now.Add(time.Hour)
 		}
-		commands, err := planServices(tx, now.Unix())
+		if lightMode() && servicesIdle(tx) {
+			serviceWake.wait(maintenanceIdleInterval)
+			continue
+		}
+		commands, err := planServices(tx, time.Now().Unix())
 		if err != nil {
 			log.Printf("节点自愈巡检失败: %v", err)
 		}
 		for _, d := range commands {
 			go d.deliver(tx)
 		}
-		time.Sleep(2 * time.Second)
+		serviceWake.wait(2 * time.Second)
 	}
 }

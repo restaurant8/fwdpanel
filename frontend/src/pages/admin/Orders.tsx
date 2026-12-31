@@ -9,6 +9,7 @@ import { Order, orderColumns } from '../Orders'
 // 订单管理和邀请记录共用同一张表：邀请记录只显示「邀请返利」类型的记录。
 export default function AdminOrders({ kind }: { kind: 'orders' | 'afflog' }) {
   const { message, modal } = AntApp.useApp()
+  const [saving, setSaving] = useState(false)
   const [rows, setRows] = useState<Order[]>([])
   const [loading, setLoading] = useState(true)
   const [selected, setSelected] = useState<number[]>([])
@@ -31,6 +32,8 @@ export default function AdminOrders({ kind }: { kind: 'orders' | 'afflog' }) {
 
   const save = async () => {
     if (!d?.user_id || !d.amount) return message.error('请填写用户 ID 和不为 0 的金额')
+    if (saving) return
+    setSaving(true)
     try {
       await api('POST', '/admin/orders/manual', d)
       message.success('已记账，用户余额已更新')
@@ -38,12 +41,12 @@ export default function AdminOrders({ kind }: { kind: 'orders' | 'afflog' }) {
       load()
     } catch (e) {
       message.error(errMsg(e))
-    }
+    } finally { setSaving(false) }
   }
   const del = () => {
     if (!selected.length) return message.info('请先勾选记录')
     modal.confirm({
-      title: `删除选中的 ${selected.length} 条记录？`, content: '只删除记录本身，不会改动用户余额。',
+      title: `隐藏选中的 ${selected.length} 条记录？`, content: '待支付订单不受影响，资金流水保留供结算与核对。',
       onOk: () => api('POST', '/admin/orders/delete', { ids: selected }).then(() => { setSelected([]); load() }, (e) => message.error(errMsg(e))),
     })
   }
@@ -56,14 +59,14 @@ export default function AdminOrders({ kind }: { kind: 'orders' | 'afflog' }) {
     <Card title={kind === 'orders' ? '管理订单' : '管理邀请记录'}>
       <Space size={14} style={{ marginBottom: 14 }}>
         <Button icon={<FileAddOutlined />} onClick={() => setD({ user_id: null, info: '', amount: null })}>手动记账</Button>
-        <Button icon={<DeleteOutlined />} onClick={del}>删除选中</Button>
+        <Button icon={<DeleteOutlined />} onClick={del}>隐藏选中</Button>
       </Space>
       <Table
         rowKey="id" loading={loading} columns={cols} dataSource={rows} scroll={{ x: 'max-content' }}
         pagination={{ hideOnSinglePage: true, showTotal: (t) => `共 ${t} 条` }}
         rowSelection={{ selectedRowKeys: selected, onChange: (k) => setSelected(k as number[]) }}
       />
-      <Modal title="手动记账" open={!!d} onCancel={() => setD(null)} onOk={save} width={416} className="tight-form" destroyOnClose>
+      <Modal title="手动记账" open={!!d} confirmLoading={saving} onCancel={() => setD(null)} onOk={save} width={416} className="tight-form" destroyOnClose>
         {d && (
           <>
             <p>手动记账，负数金额代表扣除。</p>

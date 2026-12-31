@@ -47,6 +47,12 @@ class Wizard(unittest.TestCase):
                 self.assertNotIn(b"secret", path.read_bytes())
         return log
 
+    def test_quick_profiles(self):
+        self.run_wizard([("请选择", "4"), ("访问方式", "2"), ("请输入面板端口", "8081"), ("确认安装", "")])
+        self.assertIn("-initial-profile=multi", self.case.unit.read_text())
+        self.case.install(self.case.managed, ["-port", "8082"])
+        self.assertIn("-initial-profile=multi", self.case.unit.read_text())
+
     def test_default_sqlite(self):
         log = self.run_wizard(PORT + SQLITE + [("设置 admin 密码", "", True), ("确认安装", "")])
         self.assertIn("离线安装", log)

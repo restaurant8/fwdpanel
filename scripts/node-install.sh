@@ -12,7 +12,7 @@
 # NODE_SHA256 可固定裸程序 SHA256。也可按架构设置 NODE_SHA256_LINUX_AMD64、_AMD64V3、_ARM64。
 # 离线升级：NO_DOWNLOAD=1 S=nodeclient bash nodeclient_pkg/install.sh rel_nodeclient update
 # 显式传递 -enable-restart 允许面板重启节点进程，-enable-upgrade 允许滚动升级。两项独立且默认关闭。
-# 向导里的在线终端默认关闭。非交互安装保持旧版默认值，TERMINAL=0 可禁用。
+# 在线终端和远程卸载独立授权。所有安装方式默认关闭，需明确指定 TERMINAL=1 或 -enable-uninstall。
 # OPT=1 和 TOOLS=1 分别启用网络优化、工具安装。
 set +x
 set -e
@@ -108,6 +108,91 @@ fwd_install_deps() {
 }
 # END FWD_INSTALL_DEPS
 
+# BEGIN FWD_MENU
+# 两个安装脚本都可单独运行。安装成功后共享一个服务选择器。
+fwd_trusted_path() {
+  local meta mode
+  [[ ! -L $1 ]] || return 1
+  meta="$(stat -c '%u %a' -- "$1" 2>/dev/null)" || return 1
+  [[ $meta =~ ^0[[:space:]][0-7]{3,4}$ ]] || return 1
+  mode=${meta#* }
+  (( (8#$mode & 022) == 0 ))
+}
+
+fwd_install_launcher() (
+  set +e
+  local bin=/usr/local/bin target tmp old line
+  target="$bin/fwd"
+  [[ ! -L $bin ]] && mkdir -p "$bin" && fwd_trusted_path "$bin" || exit 1
+  old="$(command -v fwd 2>/dev/null)"
+  [[ -z $old || $old == "$target" ]] || exit 1
+  if [[ -e $target || -L $target ]]; then
+    [[ -f $target ]] && fwd_trusted_path "$target" || exit 1
+    { IFS= read -r line && IFS= read -r line; } < "$target"
+    [[ $line == '# fwdpanel service selector' ]] || exit 1
+  fi
+  tmp="$(mktemp "$bin/.fwd.XXXXXXXX")" || exit 1
+  trap 'rm -f -- "$tmp"' EXIT
+  {
+    printf '%s\n' '#!/bin/bash' '# fwdpanel service selector' 'set +x' 'umask 077'
+    declare -f fwd_trusted_path
+    cat <<'FWD_SELECTOR'
+if [[ $(id -u) != 0 ]]; then echo '请使用 root 登录后再输入 fwd。'; exit 1; fi
+manager_kind() {
+  local file=$1 dir=${1%/*} first mark
+  [[ -f $file && -d $dir && ${dir##*/} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] || return 1
+  fwd_trusted_path "$dir" && fwd_trusted_path "$file" || return 1
+  { IFS= read -r first && IFS= read -r mark; } < "$file" || return 1
+  [[ $first == '#!/bin/bash' ]] || return 1
+  if [[ $dir == /opt/fwdpanel && $mark == '# fwdpanel address manager' ]]; then
+    echo '面板'
+  elif [[ $mark == '# fwdpanel node manager' ]]; then
+    echo "节点  ${dir##*/}"
+  else
+    return 1
+  fi
+}
+while :; do
+  fwd_trusted_path /opt || { echo '请检查 /opt 的属主及写入权限。'; exit 1; }
+  files=() labels=()
+  for file in /opt/*/manage.sh; do
+    label="$(manager_kind "$file")" || continue
+    if [[ $label == 面板 ]]; then
+      files=("$file" "${files[@]}"); labels=("$label" "${labels[@]}")
+    else
+      files+=("$file"); labels+=("$label")
+    fi
+  done
+  case ${#files[@]} in
+    0) echo '没有找到可管理的本机服务。请先用本项目的安装器安装或更新服务。'; exit 1 ;;
+    1) exec bash "${files[0]}" ;;
+  esac
+  printf '\n===== fwdpanel 本机管理 =====\n'
+  for i in "${!labels[@]}"; do printf '  %d) %s\n' "$((i+1))" "${labels[i]}"; done
+  printf '  0) 退出\n请输入服务编号 [0] '
+  IFS= read -r n || exit 0
+  [[ -n $n && $n != 0 ]] || exit 0
+  if [[ ! $n =~ ^[1-9][0-9]{0,5}$ ]] || (( n > ${#files[@]} )); then
+    echo '请从上方列表选择编号。'; continue
+  fi
+  file=${files[n-1]}
+  manager_kind "$file" >/dev/null || continue
+  bash "$file" || echo '本次管理操作未完成。'
+done
+FWD_SELECTOR
+  } > "$tmp" || exit 1
+  bash -n "$tmp" && chmod 700 "$tmp" && mv -f -- "$tmp" "$target" || exit 1
+  [[ $(command -v fwd) == "$target" ]]
+)
+fwd_menu_hint() {
+  if fwd_install_launcher 2>/dev/null; then
+    echo '以后只需输入 fwd，按数字管理本机面板和节点。'
+  else
+    echo "快捷命令 fwd 未注册（命令冲突、目录只读或权限不安全）。本机菜单入口  bash $DIR/manage.sh"
+  fi
+}
+# END FWD_MENU
+
 fwd_check_host
 
 MODE=install
@@ -163,6 +248,18 @@ has_service_line() {
   done < "$1"
   return 1
 }
+node_owned_manager() {
+  local first marker
+  [[ -f $1 && -x $1 ]] && fwd_trusted_path "$1" || return 1
+  { IFS= read -r first && IFS= read -r marker; } < "$1" || return 1
+  [[ $first == '#!/bin/bash' && $marker == '# fwdpanel node manager' ]]
+}
+node_owned_uninstall() {
+  [[ -f $1 && -x $1 ]] && fwd_trusted_path "$1" || return 1
+  has_service_line "$1" "exec /bin/bash $DIR/manage.sh uninstall" ||
+    { has_service_line "$1" "systemctl disable --now $NAME 2>/dev/null" &&
+      has_service_line "$1" "rm -rf $DIR /opt/$NAME.uninstall.sh"; }
+}
 
 # 没有用 S= 指定服务名、又是在终端里运行时进入引导模式；否则不提问
 NAME="${S:-}"
@@ -186,14 +283,21 @@ UNIT_PATH="/etc/systemd/system/$NAME.service"
 if [ -e "$DIR" ] || [ -e "$UNIT_PATH" ]; then
   [[ -f $UNIT_PATH && -f $DIR/start.sh ]] ||
     fail "同名服务或目录不属于本项目，请换一个服务名"
-  for file in start.sh env.sh nodeclient panel.url; do
+  for file in start.sh env.sh nodeclient panel.url manage.sh; do
     [[ ! -L $DIR/$file && ( ! -e $DIR/$file || -f $DIR/$file ) ]] || fail "服务文件必须是普通文件"
   done
   has_service_line "$UNIT_PATH" "ExecStart=$DIR/start.sh" &&
     has_service_line "$DIR/start.sh" 'exec ./nodeclient *' ||
     fail "同名服务或目录不属于本项目，请换一个服务名"
+  if [ -e "$DIR/manage.sh" ]; then
+    node_owned_manager "$DIR/manage.sh" || fail "已有其它管理脚本或权限不安全，拒绝覆盖 manage.sh"
+  fi
 elif systemctl cat "$NAME.service" >/dev/null 2>&1; then
   fail "已存在其他同名服务，请换一个服务名"
+fi
+if [ -e "/opt/$NAME.uninstall.sh" ]; then
+  [[ -f $UNIT_PATH ]] && node_owned_uninstall "/opt/$NAME.uninstall.sh" ||
+    fail "已有其它卸载文件或权限不安全，拒绝覆盖"
 fi
 
 # 先确定离线模式，再进行依赖检查。找不到包内程序时禁止回退到联网安装。
@@ -292,7 +396,13 @@ if [ "$GUIDED" = 1 ]; then
   if [ -n "${NYA_PROXY:-}" ]; then echo "本次通信代理将保存到 $DIR/env.sh。"
   elif [ "${NYA_PROXY+x}" = x ]; then echo "将清除安装器保存的通信代理。"
   elif [ -f "$DIR/env.sh" ]; then echo "保留节点原有的通信代理设置。"; fi
-  selection="$(ask '确认继续？[Y/n] ' y)"
+  if [ -f "$DIR/start.sh" ]; then
+    echo '安装器将停止并重新启动此节点，现有转发连接会中断。'
+    if [ "$MODE" = install ]; then echo '本次重新安装会覆盖原启动配置。'; fi
+    selection="$(ask '确认继续？[y/N] ' n)"
+  else
+    selection="$(ask '确认继续？[Y/n] ' y)"
+  fi
   case "$selection" in
     y|Y|yes|YES) ;;
     *) echo "已取消"; exit 0 ;;
@@ -343,6 +453,7 @@ install_tools() {
 SYSCTL_FILE=/etc/sysctl.d/99-fwdnode.conf
 optimize_system() {
   echo "正在优化系统网络参数..."
+  mkdir -p /etc/sysctl.d || fail "无法创建系统网络配置目录"
   {
     echo "# 由节点端安装脚本生成。删除此文件并重启系统即可恢复默认值。"
     # BBR 需要内核 4.9+；内核不支持时不写这两行，其余参数照常生效
@@ -417,6 +528,7 @@ download_curl() {
   # 不读 .curlrc，不把代理凭据放进参数或日志。未指定安装代理时沿用 curl 原生环境。
   if [ -n "${INSTALL_PROXY:-}" ]; then
     local -x http_proxy="$INSTALL_PROXY" https_proxy="$INSTALL_PROXY" NO_PROXY= no_proxy=
+    local -x HTTP_PROXY="$INSTALL_PROXY" HTTPS_PROXY="$INSTALL_PROXY" ALL_PROXY= all_proxy=
   fi
   curl -q -fgLs --proto '=http,https' --proto-redir "$REDIRECT" --max-redirs 4 "$@"
 }
@@ -583,8 +695,7 @@ if [ "$MODE" = install ]; then
     echo '[ ! -e ./env.sh ] || . ./env.sh || exit 1'
     printf 'exec ./nodeclient'
     printf ' %q' "$@"
-    # 非交互模式沿用旧版默认值。向导和面板的明确选择优先。
-    if [[ ${TERMINAL:-1} = 1 && -z $TERMINAL_ARG ]]; then printf ' -enable-terminal'; fi
+    if [[ ${TERMINAL:-0} = 1 && -z $TERMINAL_ARG ]]; then printf ' -enable-terminal'; fi
     echo
   } > "$STAGE/start.sh"
   chmod 700 "$STAGE/start.sh"
@@ -613,13 +724,505 @@ chmod 644 "$STAGE/unit"
 
 cat > "$STAGE/uninstall" <<UN
 #!/bin/bash
-systemctl disable --now $NAME 2>/dev/null
-rm -f /etc/systemd/system/$NAME.service
-systemctl daemon-reload
-rm -rf $DIR /opt/$NAME.uninstall.sh
-echo "已卸载 $NAME"
+exec /bin/bash $DIR/manage.sh uninstall
 UN
 chmod 700 "$STAGE/uninstall"
+
+# 本机菜单随程序一起生成，与安装器共用校验函数，不带安装参数或凭据。
+{
+  echo '#!/bin/bash'
+  echo '# fwdpanel node manager'
+  echo 'set +x'
+  echo 'umask 077'
+  printf 'NAME=%q\nDIR=%q\nUNIT_PATH=%q\n' "$NAME" "$DIR" "$UNIT_PATH"
+  declare -f fail manifest_digest verify_digest fwd_trusted_path has_service_line node_owned_manager node_owned_uninstall
+  cat <<'NODE_MANAGER'
+UNIT="$NAME.service"
+set -o pipefail
+unset NYA_PROXY INSTALL_PROXY REPLY BASH_ENV ENV
+node_check() {
+  local path overrides fragment
+  [[ -d $DIR && $DIR == "/opt/$NAME" && $UNIT_PATH == "/etc/systemd/system/$UNIT" &&
+     ! -e $DIR/panel && ! -L $DIR/panel ]] || return 1
+  fwd_trusted_path /opt && fwd_trusted_path "$DIR" && node_owned_manager "$DIR/manage.sh" || return 1
+  for path in "$UNIT_PATH" "$DIR/start.sh" "$DIR/env.sh" "$DIR/nodeclient"; do
+    [[ -f $path ]] && fwd_trusted_path "$path" || return 1
+  done
+  [[ -x $DIR/start.sh && -x $DIR/nodeclient ]] && has_service_line "$DIR/start.sh" 'exec ./nodeclient *' || return 1
+  fragment="$(systemctl show --property=FragmentPath --value "$UNIT" 2>/dev/null)" || return 1
+  overrides="$(systemctl show --property=DropInPaths --value "$UNIT" 2>/dev/null)" || return 1
+  [[ $fragment == "$UNIT_PATH" && -z $overrides ]] || return 1
+  awk -v d="$DIR" '
+    /^[[:space:]]*(Also|Conflicts|PropagatesStopTo|ExecStartPre|ExecStartPost|ExecStop|ExecStopPost)[[:space:]]*=/ { bad=1 }
+    /^[[:space:]]*ExecStart[[:space:]]*=/ { if ($0 != "ExecStart=" d "/start.sh") bad=1; starts++ }
+    /^[[:space:]]*WorkingDirectory[[:space:]]*=/ { if ($0 != "WorkingDirectory=" d) bad=1; dirs++ }
+    END { if (bad || starts!=1 || dirs!=1) exit 1 }' "$UNIT_PATH"
+}
+node_can_change() {
+  node_check || { echo '节点路径、权限或服务定义有变化，请先核对。'; return 1; }
+  if compgen -G "$DIR/nodeclient.rollout-*" >/dev/null; then
+    echo '检测到滚动升级文件，请先在面板确认升级已经结束。'
+    return 1
+  fi
+}
+node_active_state() {
+  local state
+  state="$(systemctl show --property=ActiveState --value "$UNIT" 2>/dev/null)" || return 1
+  case "$state" in active|inactive|failed) echo "$state" ;; *) return 1 ;; esac
+}
+node_approve() {
+  local answer
+  echo "$1"
+  printf '输入 1 确认，直接回车取消 [取消] '
+  if IFS= read -r answer && [[ $answer == 1 ]]; then return 0; fi
+  echo '已取消。'
+  return 1
+}
+node_confirm() {
+  echo "$1"
+  node_approve "保存后，正在运行的 $NAME 会重新加载配置并重启，现有转发连接会中断。已停止的节点只保存，不会自动启动。"
+}
+node_restart() {
+  systemctl restart "$UNIT" >/dev/null 2>&1 && sleep 2 && systemctl is-active --quiet "$UNIT" >/dev/null 2>&1
+}
+node_restore_change() {
+  trap - EXIT HUP INT TERM
+  if cp -p "$backup/old" "$backup/restore" && mv -f "$backup/restore" "$target" &&
+     { [[ $state != active ]] || node_restart; }; then
+    rm -rf "$backup"
+    echo '应用失败，已恢复原文件和之前的服务状态。' >&2
+  else
+    echo "自动恢复未完成，旧文件保留在 $backup/old。请先检查本节点的服务状态。" >&2
+  fi
+}
+# 提交前已由调用方获得确认。用同一文件系统中的临时文件原子替换，失败只恢复本次目标。
+node_apply() (
+  local target="$DIR/$2" mode=700 state backup
+  case "$2" in
+    env.sh) mode=600 ;;
+    start.sh|nodeclient) ;;
+    *) exit 1 ;;
+  esac
+  node_can_change || exit 1
+  state="$(node_active_state)" || fail '节点正在切换状态或状态未知，请稍后再试。'
+  [[ -f $1 && ! -L $1 ]] || fail '暂存文件无效。'
+  backup="$(mktemp -d "$DIR/.change.XXXXXXXX")" || fail '无法创建临时备份。'
+  trap 'rm -rf "$backup"' EXIT
+  cp -p "$target" "$backup/old" && cp "$1" "$backup/new" && chmod "$mode" "$backup/new" ||
+    fail '无法保存备份或暂存新文件，未进行变更。'
+  if [[ $2 != nodeclient ]]; then
+    bash -n "$backup/new" 2>/dev/null || fail '配置语法有误，已保留原文件。'
+  fi
+  trap node_restore_change EXIT
+  trap 'exit 130' HUP INT TERM
+  mv -f "$backup/new" "$target" || exit 1
+  if [[ $state == active ]]; then
+    node_restart || exit 1
+    echo '已保存，节点已重启。请在面板确认节点在线、监听和转发正常。'
+  else
+    echo '已保存。节点尚未运行，选择主菜单 2 启动后生效。'
+  fi
+  trap 'rm -rf "$backup"' EXIT
+  trap - HUP INT TERM
+)
+node_control() {
+  local action="$1"
+  case "$action" in
+    stop) node_approve "停止 $NAME 会中断本节点全部转发，开机启动设置不变。" || return ;;
+    restart) node_approve "重启 $NAME 将重新加载启动参数和环境配置，现有转发连接会中断。" || return ;;
+    start) ;;
+    *) return 1 ;;
+  esac
+  node_can_change || return 1
+  case "$action" in
+    stop) systemctl stop "$UNIT" >/dev/null 2>&1 && [[ $(node_active_state) == inactive ]] && { echo '节点已停止。'; return; } ;;
+    start) systemctl start "$UNIT" >/dev/null 2>&1 && sleep 2 && systemctl is-active --quiet "$UNIT" >/dev/null 2>&1 && { echo '节点已启动。'; return; } ;;
+    restart) node_restart && { echo '节点已重新加载配置并重启。'; return; } ;;
+  esac
+  echo '操作未成功，请用 1 查看状态，或用 5 查看故障摘要。'
+}
+node_version() {
+  local v
+  v="$("$1" -version 2>/dev/null)" || return 1
+  [[ ${#v} -le 64 && $v =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$ ]] || return 1
+  echo "$v"
+}
+node_status() {
+  local state enabled version
+  case "$(node_active_state)" in
+    active) state=运行中 ;; inactive) state=已停止 ;; failed) state=启动失败 ;; *) state=正在切换或无法读取 ;;
+  esac
+  if systemctl is-enabled --quiet "$UNIT" >/dev/null 2>&1; then enabled=已开启; else enabled=未开启或未知; fi
+  version="$(node_version "$DIR/nodeclient")" || version=无法读取
+  printf '本机节点  %s\n已安装版本  %s\n服务状态  %s\n开机启动  %s\n' "$NAME" "$version" "$state" "$enabled"
+  node_show_proxy
+  echo '服务运行时，请再到面板确认节点在线和转发情况。'
+}
+node_diagnose() {
+  local summary
+  summary="$(journalctl -u "$UNIT" --no-pager -n 120 -o cat 2>/dev/null | awk '
+    /NYA_PROXY|代理地址无效|代理.*不可达/ { proxy++ }
+    /同步失败|面板暂时不可达|面板控制连接失败/ { syncs++ }
+    /监听.*失败|address already in use|端口.*不可用/ { ports++ }
+    /证书|x509|握手失败/ { tls++ }
+    /对接密钥|401 Unauthorized|403 Forbidden|角色不符/ { auth++ }
+    END {
+      printf "已检查最近 %d 条服务日志，只显示故障次数。\n", NR
+      printf "代理异常 %d，面板连接异常 %d，监听异常 %d，证书或握手异常 %d，身份异常 %d\n", proxy, syncs, ports, tls, auth
+      if (proxy || syncs) print "请检查本机网络、面板通信地址和菜单 6 的代理设置。"
+      if (ports) print "请检查监听端口是否已被本机其他服务占用。"
+      if (tls) print "请核对系统时间、域名与证书。"
+      if (auth) print "请核对设备组类型和对接信息。"
+    }')" || { echo '无法读取服务日志，请检查系统日志服务。'; return 1; }
+  printf '%s\n' "$summary"
+}
+node_proxy_state() {
+  awk '
+    /^export NYA_PROXY=.* # fwdpanel-managed-proxy$/ { saved=1; on=1; next }
+    /^unset NYA_PROXY # fwdpanel-managed-proxy$/ { legacy=1; on=0; next }
+    END { print on ? "enabled" : (saved ? "paused" : (legacy ? "legacy" : "empty")) }' "$DIR/env.sh"
+}
+node_show_proxy() {
+  case "$(node_proxy_state)" in
+    enabled) echo '通信代理  已配置并启用' ;;
+    paused) echo '通信代理  已暂停，仍保留配置' ;;
+    empty) echo '通信代理  菜单尚未保存代理' ;;
+    legacy) echo '检测到旧版清除标记，可能阻止手动设置。选 4 可移除该标记。' ;;
+    *) echo '通信代理  无法读取' ;;
+  esac
+  if awk '!/ # fwdpanel-managed-proxy$/ && /^[[:space:]]*(export[[:space:]]+)?(NYA_PROXY|https?_proxy|HTTPS?_PROXY)=/ { custom=1 }
+          END { exit !custom }' "$DIR/env.sh"; then
+    echo '另有手动代理配置，菜单不会删除这些行。请一并核对实际通信方式。'
+  fi
+}
+node_proxy() (
+  local action value status tmp message
+  export -n value
+  node_show_proxy
+  echo '显式通信代理仅用于连接面板，并关闭公网地址探测。请按需配置对外地址。业务转发不走该代理，暂停或清除后面板通信仍可能使用系统代理。'
+  echo '  1) 添加或修改代理，立即启用'
+  echo '  2) 启用已保存的代理'
+  echo '  3) 暂停代理，保留链接供下次启用'
+  echo '  4) 清除菜单保存的代理链接'
+  echo '  5) 重新加载配置并重启节点'
+  printf '  0) 返回\n请输入编号 [0] '
+  IFS= read -r action || exit 0
+  status="$(node_proxy_state)" || fail '无法读取当前配置。'
+  case "$action" in
+    1)
+      echo '支持 HTTP、HTTPS、SOCKS5、SOCKS5H、SS、Trojan、TUIC。示例 socks5://127.0.0.1:1080'
+      printf '粘贴完整代理链接（隐藏输入，回车取消） '
+      IFS= read -rs value || exit 0
+      echo
+      [[ -n $value ]] || { echo '已取消。'; exit 0; }
+      if [[ ${#value} -gt 8192 || ! $value =~ ^(https?|socks5h?|ss|trojan|tuic)://[^[:space:][:cntrl:]]+$ ]] ||
+         ! (cd "$DIR" && NYA_PROXY="$value" ./nodeclient -check-proxy) >/dev/null 2>&1; then
+        fail '代理链接未通过本机校验。请检查协议、地址、端口及凭据，或确认节点版本支持代理校验。原配置未改动。'
+      fi
+      message='将替换并启用通信代理。链接已通过格式校验，实际连通性请在面板确认。'
+      ;;
+    2) [[ $status == paused ]] || fail '请先用 1 保存代理，或用 5 重新加载已启用的配置。'
+       message='即将启用已保存的通信代理。' ;;
+    3) [[ $status == enabled ]] || fail '没有正在启用的菜单代理。'
+       message='将暂停通信代理，链接仍保存在本机。' ;;
+    4) [[ $status != empty ]] || fail '没有菜单保存的代理可清除。'
+       message='将删除菜单保存的代理链接，以后需重新输入。' ;;
+    5) node_control restart; exit ;;
+    0|'') exit 0 ;;
+    *) fail '请从代理菜单选择编号。' ;;
+  esac
+  node_confirm "$message" || exit 0
+  tmp="$(mktemp "$DIR/.proxy.XXXXXXXX")" || fail '无法暂存代理配置。'
+  trap 'rm -f "$tmp"' EXIT
+  # 暂停时在已校验的 export 后追加 unset。再次启用只移除标记行，无需解析链接或执行环境脚本。
+  awk -v action="$action" '
+    /^export NYA_PROXY=.* # fwdpanel-managed-proxy$/ { if (action==2 || action==3) print; next }
+    /^unset NYA_PROXY # fwdpanel-managed-proxy$/ { next }
+    { print }' "$DIR/env.sh" > "$tmp" || fail '无法读取代理配置。'
+  case "$action" in
+    1) printf 'export NYA_PROXY=%q # fwdpanel-managed-proxy\n' "$value" >> "$tmp" || exit 1 ;;
+    3) echo 'unset NYA_PROXY # fwdpanel-managed-proxy' >> "$tmp" || exit 1 ;;
+  esac
+  unset value
+  node_apply "$tmp" env.sh
+)
+# 版本按主、次、修订号及预发布标识比较。同一版本的正式版优先于开发版。
+node_newer() {
+  LC_ALL=C awk -v a="${1#v}" -v b="${2#v}" '
+    function cmp(x,y, xn,yn) {
+      xn=(x ~ /^[0-9]+$/); yn=(y ~ /^[0-9]+$/)
+      if (xn!=yn) return xn ? -1 : 1
+      if (xn && length(x)!=length(y)) return length(x)-length(y)
+      return ("v" x=="v" y) ? 0 : (("v" x>"v" y) ? 1 : -1)
+    }
+    function parse(v,parts,pre, i,n) {
+      sub(/\+.*/,"",v)
+      i=index(v,"-")
+      split(i ? substr(v,1,i-1) : v,parts,/[.]/)
+      if (!i) return 0
+      n=split(substr(v,i+1),pre,/[.]/)
+      for (i=1;i<=n;i++) if (pre[i] ~ /^0[0-9]+$/) exit 1
+      return n
+    }
+    BEGIN {
+      m=parse(a,A,P); n=parse(b,B,Q)
+      for (i=1;i<=3;i++) if ((c=cmp(A[i],B[i]))) exit (c<0)
+      if (!m || !n) exit !(!m && n)
+      for (i=1;i<=m && i<=n;i++) if ((c=cmp(P[i],Q[i]))) exit (c<0)
+      exit !(m>n)
+    }'
+}
+node_upgrade() (
+  local action folder file arch machine tmp current next digest before
+  echo '推荐在面板「批量管理」选择此节点，发起滚动升级并查看验证结果。'
+  echo '支持热升级的节点可保留现有连接；未开启时，请先确认没有活动连接。'
+  echo '  1) 查看面板升级步骤'
+  echo '  2) 使用本机已解压的离线节点包（重启会中断转发）'
+  printf '  0) 返回\n请输入编号 [0] '
+  IFS= read -r action || exit 0
+  case "$action" in
+    1) echo '先升级面板，再到批量管理选择已授权升级且在线的节点。先选一台，检查预检结果后创建升级计划。'
+       echo '等待版本、同步与监听验证通过，再升级其他节点。面板升级期间请勿在本机同时操作。'
+       exit 0 ;;
+    2) ;;
+    0|'') exit 0 ;;
+    *) fail '请选择 1 或 2。' ;;
+  esac
+  echo '请从当前可信面板或本项目发行页下载对应架构的节点包，核对来源和校验值后解压。'
+  printf '输入解压后 nodeclient_pkg 的完整目录路径（回车取消） '
+  IFS= read -r folder || exit 0
+  [[ -n $folder ]] || exit 0
+  folder="${folder%/}"
+  [[ $folder == /* && -d $folder && $folder != *[[:cntrl:]]* ]] && fwd_trusted_path "$folder" ||
+    fail '请选择由 root 管理的真实目录，不支持相对路径或符号链接。'
+  for file in ARCH nodeclient SHA256SUMS install.sh; do
+    [[ -f $folder/$file ]] && fwd_trusted_path "$folder/$file" ||
+      fail "离线包缺少 $file 或文件权限不安全。"
+  done
+  tmp="$(mktemp -d "$DIR/.upgrade.XXXXXXXX")" || fail '无法暂存离线包。'
+  trap 'rm -rf "$tmp"' EXIT
+  cp "$folder/SHA256SUMS" "$tmp/SHA256SUMS" || fail '无法复制校验清单。'
+  for file in ARCH nodeclient install.sh; do
+    cp "$folder/$file" "$tmp/$file" &&
+      verify_digest "$tmp/$file" "$(manifest_digest "$tmp/SHA256SUMS" "$file")" ||
+      fail "离线包 $file 校验失败，服务未改动。"
+  done
+  IFS= read -r arch < "$tmp/ARCH" || fail '无法读取包架构。'
+  [[ $(head -c 4 "$tmp/nodeclient") == $'\177ELF' ]] &&
+    LC_ALL=C grep -aFq $'path\tfwdpanel/nodeclient' "$tmp/nodeclient" ||
+    fail '文件不是本项目的 Linux 节点程序。'
+  machine="$(od -An -tu2 -j18 -N2 "$tmp/nodeclient" | tr -d '[:space:]')"
+  case "$(uname -m):$arch:$machine" in
+    aarch64:linux_arm64:183|arm64:linux_arm64:183|x86_64:linux_amd64:62|amd64:linux_amd64:62) ;;
+    x86_64:linux_amd64v3:62|amd64:linux_amd64v3:62)
+      ! grep -Fq 'Intel Core Processor (Broadwell)' /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo &&
+        grep -qw bmi2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo || fail '请改用通用 amd64 包。' ;;
+    *) fail '离线包与本机架构不匹配。' ;;
+  esac
+  node_can_change || exit 1
+  before="$(sha256sum < "$DIR/nodeclient")" || fail '无法检查本机节点程序。'
+  current="$(node_version "$DIR/nodeclient")" || fail '无法确定当前版本，为防止降级已停止。'
+  digest="$(manifest_digest "$tmp/SHA256SUMS" nodeclient)"
+  echo "节点程序 SHA256  $digest"
+  node_approve '包内校验通过。请确认已核实包来源，允许以 root 运行新程序读取版本。本步骤不会停止服务。' || exit 0
+  chmod 700 "$tmp/nodeclient" && next="$(node_version "$tmp/nodeclient")" || fail '新程序无法读取版本，原服务未改动。'
+  echo "当前版本 $current，离线包版本 $next。"
+  node_newer "$next" "$current" || fail '只允许升级到更高版本，服务未改动。'
+  node_confirm "仅更新 $NAME 的节点程序，保留配置、代理及节点身份。" || exit 0
+  verify_digest "$DIR/nodeclient" "${before%% *}" && verify_digest "$tmp/nodeclient" "$digest" ||
+    fail '程序在确认期间有变化，请重新检查版本。'
+  node_apply "$tmp/nodeclient" nodeclient
+)
+node_uninstall() {
+  local name state file script="/opt/$NAME.uninstall.sh"
+  echo "将停止并删除本机节点 $NAME，立即中断全部转发连接。"
+  echo '将删除本节点的程序、启动配置、通信代理、默认身份和本地恢复记录。请提前备份。'
+  node_approve '只卸载当前节点，其他服务、面板和系统网络设置保留。此操作不可撤销。' || return 0
+  printf '再次确认，请完整输入服务名 %s（回车取消） ' "$NAME"
+  if ! IFS= read -r name || [[ $name != "$NAME" ]]; then echo '已取消。'; return 0; fi
+  node_can_change || return 1
+  if [[ -e $script || -L $script ]]; then
+    node_owned_uninstall "$script" || fail '卸载入口有变化，已停止操作。'
+  fi
+  if [[ -r /proc/self/mountinfo ]] && ! awk -v dir="$DIR" '$5==dir || index($5,dir "/")==1 {exit 1}' /proc/self/mountinfo; then
+    fail '节点目录含挂载点，已取消卸载。'
+  fi
+  systemctl disable --now "$UNIT" >/dev/null 2>&1 || fail '无法停用节点，未删除文件。'
+  state="$(node_active_state)"
+  [[ $state == inactive || $state == failed ]] || fail '无法确认节点已停止，未删除文件。'
+  node_can_change || return 1
+  rm -f "$UNIT_PATH" && systemctl daemon-reload >/dev/null 2>&1 || fail '无法移除服务定义，请核对系统服务。'
+  # 只移除安装器及节点约定的文件，不递归删除目录中的手动配置或其它文件。
+  for file in nodeclient start.sh env.sh panel.url node_id node_id.panel node_id.fallback node_id.recovery node_id.traffic manage.sh; do
+    [[ -f "$DIR/$file" && ! -L "$DIR/$file" ]] || continue
+    rm -f "$DIR/$file" || fail "未能移除 $file，请核对安装目录。"
+  done
+  rm -f "$script" || fail '无法移除本机卸载入口。'
+  rmdir "$DIR" 2>/dev/null || echo "目录 $DIR 中仍有其他文件，已保留供你检查。"
+  echo "已卸载本机节点 $NAME。"
+  exit 0
+}
+node_menu() {
+  local choice
+  [[ $(id -u) == 0 ]] || fail '请用 root 登录后再打开菜单。'
+  [[ $0 == "$DIR/manage.sh" && ${BASH_SOURCE[0]} == "$0" && $NAME =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] ||
+    fail '请使用 fwd 打开本机节点菜单。'
+  node_check || fail '无法确认本节点的安装目录、文件权限或系统服务，请检查是否存在自定义覆盖配置。'
+  if command -v flock >/dev/null; then
+    exec 9<"$DIR" && flock -n 9 || fail '该节点已有管理菜单打开，请先结束其他操作。'
+  else
+    mkdir "/opt/.$NAME.menu" 2>/dev/null || fail '该节点菜单已打开或上次异常退出，请先检查管理进程。'
+    trap 'rmdir "/opt/.$NAME.menu" 2>/dev/null' EXIT
+    trap 'exit 130' HUP INT TERM
+  fi
+  if [[ $# == 1 && $1 == uninstall ]]; then node_uninstall; return; fi
+  [[ $# == 0 ]] || fail '请直接使用 fwd 打开菜单。'
+  while :; do
+    printf '\n===== 本机节点管理  %s =====\n' "$NAME"
+    echo '  1) 查看版本与运行状态'
+    echo '  2) 启动节点'
+    echo '  3) 停止节点'
+    echo '  4) 重新加载配置并重启'
+    echo '  5) 查看故障摘要（隐藏原始日志）'
+    echo '  6) 通信代理（配置、启用、暂停、清除）'
+    echo '  7) 安全升级'
+    echo '  8) 配置与高级操作'
+    echo '  9) 卸载此节点'
+    printf '  0) 返回或退出\n请输入编号 [0] '
+    IFS= read -r choice || return 0
+    [[ -n $choice && $choice != 0 ]] || return 0
+    node_check || fail '安装或权限有变化，请重新打开菜单。'
+    case "$choice" in
+      1) node_status ;;
+      2) node_control start ;;
+      3) node_control stop ;;
+      4) node_control restart ;;
+      5) node_diagnose ;;
+      6) node_proxy ;;
+      7) node_upgrade ;;
+      8) fwd_node_settings ;;
+      9) node_uninstall ;;
+      *) echo '请从上方菜单选择一个数字。' ;;
+    esac
+  done
+}
+NODE_MANAGER
+  cat <<'NODE_SETTINGS'
+# 地址仅由节点本机覆盖。保留安装地址、已签名迁移记录和其它环境配置。
+node_recover_address() (
+  local value tmp
+  if [[ $1 == manual ]]; then
+    echo '正常更换域名请在网页「站点设置」操作。本机指定地址会暂停自动迁移。'
+    printf '请输入你控制的 HTTPS 面板地址，可带端口，直接回车取消 '
+    IFS= read -r value && [[ -n $value ]] || exit 0
+    if [[ ${#value} -gt 320 || $value != https://* ]] ||
+        ! (cd "$DIR" && NODE_PANEL_URL="$value" ./nodeclient -check-address) >/dev/null 2>&1; then
+      fail '地址格式不正确或节点版本太旧。请只填 HTTPS 域名及可选端口。'
+    fi
+    node_confirm "节点会向 $value 发送对接凭据。请确认该地址属于你、已部署原面板并能正常访问。" || exit 0
+  else
+    grep -Eq '^export NODE_PANEL_URL=.* # fwdpanel-managed-address$' "$DIR/env.sh" ||
+      fail '菜单没有指定地址。手动设置的环境变量会原样保留。'
+    node_confirm '删除菜单指定的地址，重新使用原配置和迁移记录。请先确认原域名仍安全可用。' || exit 0
+  fi
+  tmp="$(mktemp "$DIR/.address.XXXXXXXX")" || fail '无法暂存地址。'
+  trap 'rm -f "$tmp"' EXIT
+  awk '!/^export NODE_PANEL_URL=.* # fwdpanel-managed-address$/' "$DIR/env.sh" > "$tmp" || exit 1
+  if [[ -n $value ]]; then
+    printf 'export NODE_PANEL_URL=%q # fwdpanel-managed-address\n' "$value" >> "$tmp" || exit 1
+  fi
+  node_apply "$tmp" env.sh
+)
+# 仅写入菜单内列出的常量。保留安装时的参数和引号，不执行或拆解原启动行。
+node_local_option() (
+  local key="$1" val="$2" tmp
+  case "$key=$val" in
+    recovery-ttl=0|recovery-ttl=6h|recovery-ttl=24h|recovery-ttl=72h|recovery-ttl=168h) ;;
+    enable-restart=true|enable-restart=false|enable-upgrade=true|enable-upgrade=false|enable-terminal=true|enable-terminal=false|enable-uninstall=true|enable-uninstall=false) ;;
+    *) exit 1 ;;
+  esac
+  tmp="$(mktemp "$DIR/.options.XXXXXXXX")" || fail '无法暂存选项。'
+  trap 'rm -f "$tmp"' EXIT
+  awk -v k="-$key=" -v value="$val" '
+    BEGIN { suffix=" \"${fwd_menu_args[@]}\"" }
+    /^fwd_menu_args=\(\)$/ { if (managed++) exit 1; next }
+    /^fwd_menu_args\+=\( -[a-z-]+=[a-z0-9]+ \)$/ {
+      if (!managed || found) exit 1
+      if (index($2,k)!=1) extra=extra $0 "\n"
+      next
+    }
+    /^fwd_menu_args/ { exit 1 }
+    /^exec \.\/nodeclient / {
+      if (found++ || / --( |$)/) exit 1
+      if (managed) {
+        if (substr($0,length($0)-length(suffix)+1)!=suffix) exit 1
+      } else if (index($0,"fwd_menu_args")) exit 1
+      print "fwd_menu_args=()"
+      printf "%sfwd_menu_args+=( %s%s )\n", extra, k, value
+      print $0 (managed ? "" : suffix)
+      next
+    }
+    { if (found || managed) exit 1; print }
+    END { if (found!=1) exit 1 }' "$DIR/start.sh" > "$tmp" || fail '启动脚本含有自定义设置，已保留原文件。'
+  node_apply "$tmp" start.sh
+)
+fwd_node_settings() (
+  local item choice key name val
+  echo '节点本机设置。转发规则、备用地址和调度请在网页管理。'
+  echo '  1) 面板失联，手动指定 HTTPS 地址'
+  echo '  2) 撤销菜单指定的地址，恢复原配置'
+  echo '  3) 面板失联后，节点重启时能使用多久以内的缓存'
+  echo '  4) 允许或禁止网页远程重启'
+  echo '  5) 允许或禁止网页滚动升级'
+  echo '  6) 允许或禁止网页在线终端'
+  echo '  7) 允许或禁止网页远程卸载'
+  printf '  0) 返回\n请输入编号 [0] '
+  IFS= read -r item || exit 0
+  case "$item" in
+    1) node_recover_address manual; exit ;;
+    2) node_recover_address auto; exit ;;
+    3)
+      echo '只影响失联后重新启动的节点，过期的缓存无法恢复。已运行的转发不会按此时间停止。'
+      printf '1) 关闭恢复  2) 6 小时  3) 24 小时（默认）  4) 3 天  5) 7 天  0) 返回 [0] '
+      IFS= read -r choice || exit 0
+      case "$choice" in
+        1) val=0 ;; 2) val=6h ;; 3) val=24h ;; 4) val=72h ;; 5) val=168h ;;
+        0|'') exit 0 ;; *) fail '请选择列出的编号。' ;;
+      esac
+      node_confirm "失联恢复时限将设为 $val（0 表示关闭）。" || exit 0
+      node_local_option recovery-ttl "$val"; exit ;;
+    4) key=enable-restart; name=远程重启 ;;
+    5) key=enable-upgrade; name=滚动升级 ;;
+    6) key=enable-terminal; name=在线终端 ;;
+    7) key=enable-uninstall; name=远程卸载 ;;
+    0|'') exit 0 ;;
+    *) fail '请选择列出的编号。' ;;
+  esac
+  echo '操作只影响这台节点。系统禁用远程执行时，允许选项不会生效。'
+  printf '1) 允许  2) 禁止  0) 返回 [0] '
+  IFS= read -r choice || exit 0
+  case "$choice" in
+    1)
+      if [[ $key == enable-terminal ]]; then
+        node_approve '允许后，面板管理员可用节点进程的权限（通常为 root）在本机执行命令。确认信任所有管理员？' || exit 0
+      elif [[ $key == enable-uninstall ]]; then
+        node_approve '允许后，面板管理员可中断全部转发并删除本节点的服务、程序、启动配置、通信代理和身份记录。确认信任所有管理员？' || exit 0
+      elif [[ $key == enable-upgrade ]]; then
+        echo '面板可替换本机节点程序。仅支持 HTTPS 或直连本机面板，请确认升级来源可信。'
+      fi
+      val=true; name="允许$name" ;;
+    2) val=false; name="禁止$name" ;;
+    0|'') exit 0 ;;
+    *) fail '请选择列出的编号。' ;;
+  esac
+  node_confirm "$name。" || exit 0
+  node_local_option "$key" "$val"
+)
+NODE_SETTINGS
+  echo 'node_menu "$@"'
+} > "$STAGE/manage.sh"
+bash -n "$STAGE/manage.sh"
+chmod 700 "$STAGE/manage.sh"
 
 # 只更新安装器自己管理的行，用户的环境文件不在安装器中执行。
 if [ "${NYA_PROXY+x}" = x ]; then
@@ -629,7 +1232,7 @@ if [ "${NYA_PROXY+x}" = x ]; then
   if [ -n "$NYA_PROXY" ]; then
     printf 'export NYA_PROXY=%q # fwdpanel-managed-proxy\n' "$NYA_PROXY" >> "$STAGE/env.sh"
   else
-    echo 'unset NYA_PROXY # fwdpanel-managed-proxy' >> "$STAGE/env.sh"
+    : >> "$STAGE/env.sh"
   fi
   bash -n "$STAGE/env.sh" 2>/dev/null || fail "env.sh 语法错误，已保留现有配置"
 elif [ ! -e "$DIR/env.sh" ]; then
@@ -637,18 +1240,37 @@ elif [ ! -e "$DIR/env.sh" ]; then
 fi
 
 # 下载、校验和所有备份均在停服前完成。普通升级保留原启动脚本、服务和用户设置。
-files=(nodeclient)
-dest=("$DIR/nodeclient")
+fwd_trusted_path /opt || fail '请检查 /opt 的属主及写入权限。'
+if [[ -e $DIR || -L $DIR || -e $UNIT_PATH || -L $UNIT_PATH ]]; then
+  [[ -d $DIR && -f $UNIT_PATH && -f $DIR/start.sh ]] &&
+    fwd_trusted_path "$DIR" && fwd_trusted_path "$UNIT_PATH" && fwd_trusted_path "$DIR/start.sh" &&
+    has_service_line "$UNIT_PATH" "ExecStart=$DIR/start.sh" && has_service_line "$DIR/start.sh" 'exec ./nodeclient *' ||
+    fail '服务或目录在安装期间发生变化，或权限不安全，拒绝覆盖。'
+  if command -v flock >/dev/null; then
+    exec 9<"$DIR" && flock -n 9 || fail '该节点正在管理或升级，请稍后再试。'
+  elif [[ -e /opt/.$NAME.menu ]]; then
+    fail '请先关闭该节点的管理菜单。'
+  fi
+fi
+if [[ -e $DIR/manage.sh ]]; then
+  node_owned_manager "$DIR/manage.sh" || fail '管理脚本发生变化，拒绝覆盖。'
+fi
+if [[ -e /opt/$NAME.uninstall.sh ]]; then
+  node_owned_uninstall "/opt/$NAME.uninstall.sh" || fail '卸载脚本发生变化，拒绝覆盖。'
+fi
+files=(nodeclient manage.sh uninstall)
+dest=("$DIR/nodeclient" "$DIR/manage.sh" "/opt/$NAME.uninstall.sh")
 if [ -e "$STAGE/env.sh" ]; then
   chmod 600 "$STAGE/env.sh"
   files+=(env.sh)
   dest+=("$DIR/env.sh")
 fi
 if [ "$MODE" = install ]; then
-  files+=(start.sh panel.url unit uninstall)
-  dest+=("$DIR/start.sh" "$DIR/panel.url" "$UNIT_PATH" "/opt/$NAME.uninstall.sh")
+  files+=(start.sh panel.url unit)
+  dest+=("$DIR/start.sh" "$DIR/panel.url" "$UNIT_PATH")
 fi
 for i in "${!files[@]}"; do
+  [[ ! -L ${dest[i]} ]] || fail "安装目标不能使用符号链接"
   if [ -e "${dest[i]}" ]; then
     [ -f "${dest[i]}" ] || fail "安装目标不是普通文件"
     cp -p "${dest[i]}" "$STAGE/old.${files[i]}"
@@ -701,5 +1323,6 @@ trap 'rm -rf "$STAGE"' EXIT
 trap - INT TERM HUP
 [ "$DO_OPT" = "1" ] && optimize_system
 echo
-echo "安装完成。查看日志: journalctl -fu $NAME    卸载: bash /opt/$NAME.uninstall.sh"
+echo "节点 $NAME 安装完成。修改通信代理、重新加载配置或查看状态，请打开本机菜单。"
+fwd_menu_hint
 [ -f "$SYSCTL_FILE" ] && echo "系统网络参数在 $SYSCTL_FILE（卸载节点端不会删除它）。" || true

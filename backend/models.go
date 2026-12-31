@@ -179,6 +179,7 @@ func (n *Node) host() string {
 
 // Rule 转发规则。OutGroupID 为 0 表示单端转发（入口直连目标）。
 type Rule struct {
+	PublicOnly bool   `json:"public_only,omitempty"`
 	ID         uint   `gorm:"primaryKey" json:"id"`
 	UserID     uint   `gorm:"index" json:"user_id"`
 	Name       string `gorm:"size:64" json:"name"`

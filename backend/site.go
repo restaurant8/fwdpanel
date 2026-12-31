@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"gorm.io/gorm"
 	"io"
 	"net/url"
 	"strconv"
@@ -12,10 +14,10 @@ import (
 )
 
 // 用 var 而不是 const：测试在线升级时可以用 -ldflags "-X main.panelVersion=..." 构建一个"旧版本"
-var panelVersion = "0.23.0"
+var panelVersion = "0.24.1-dev"
 
 // nodeVersion 是内嵌的节点端安装包的版本，升级计划只允许安装更高版本。
-var nodeVersion = "0.23.0"
+var nodeVersion = "0.24.1-dev"
 
 // ---------- KV：站点设置、支付通道、套餐、兑换码、推送设置 ----------
 
@@ -35,10 +37,16 @@ func handleAdminGetKV(c *gin.Context) {
 		return
 	}
 	var kv KV
-	if db.Where(&KV{Key: c.Param("key")}).First(&kv).Error != nil {
+	err := db.Where(&KV{Key: c.Param("key")}).First(&kv).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.Header("ETag", settingTag(""))
 		c.Data(200, "application/json", []byte("null"))
 		return
 	}
+	if dbFail(c, err) {
+		return
+	}
+	c.Header("ETag", settingTag(kv.Value))
 	c.Data(200, "application/json", []byte(kv.Value))
 }
 
@@ -48,9 +56,13 @@ func handleAdminPutKV(c *gin.Context) {
 		fail(c, 404, "未知的设置项")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
-	if err != nil || !json.Valid(body) {
-		fail(c, 400, "JSON 格式错误")
+	if key == "push" {
+		handleAdminSavePush(c)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, (1<<20)+1))
+	if err != nil || len(body) > 1<<20 || !json.Valid(body) || !validSetting(key, body) {
+		fail(c, 400, "设置格式、金额、重复项或取值有误")
 		return
 	}
 	if key == "site" {
@@ -67,9 +79,19 @@ func handleAdminPutKV(c *gin.Context) {
 			return
 		}
 	}
-	if dbFail(c, db.Save(&KV{Key: key, Value: string(body)}).Error) {
+	if key == "device_order" || key == "usergroup_order" {
+		err = db.Save(&KV{Key: key, Value: string(body)}).Error
+	} else {
+		err = adminWrite(c, func(tx *gorm.DB) error { return saveSetting(tx, key, c.GetHeader("If-Match"), string(body)) })
+	}
+	if errors.Is(err, errSettingConflict) {
+		fail(c, 409, err.Error())
 		return
 	}
+	if writeFailed(c, err, "设置已失效") {
+		return
+	}
+	c.Header("ETag", settingTag(string(body)))
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -80,6 +102,7 @@ func saveKV(key string, v any) {
 
 // siteSettings 是「站点设置 - 基本」和公告。
 type siteSettings struct {
+	PublicOnly        bool   `json:"public_only"`
 	NodeMirrors       string `json:"node_mirrors"`
 	NodeOverseas      string `json:"node_overseas"`
 	AllowLookingGlass bool   `json:"allow_looking_glass"`
@@ -194,7 +217,9 @@ func handleAutoRenew(c *gin.Context) {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	db.Model(me(c)).Update("auto_renew", req.On)
+	if dbFail(c, db.Model(me(c)).Update("auto_renew", req.On).Error) {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -202,26 +227,30 @@ func handleAutoRenew(c *gin.Context) {
 
 // nodeRow 是探针页（以及探针开放接口）里的一个节点。
 type nodeRow struct {
-	CapacityMbps   int             `json:"capacity_mbps,omitempty"`
-	Ports          map[string]int  `json:"ports,omitempty"`
-	ID             uint            `json:"id"`
-	Name           string          `json:"name"`
-	Note           string          `json:"note"` // 管理员给这台机器写的备注
-	IP             string          `json:"ip"`
-	IP6            string          `json:"ip6"`
-	Version        string          `json:"version"`
-	Conns          int             `json:"conns"`     // TCP 连接数 + UDP 会话数
-	ConnsTCP       int             `json:"conns_tcp"` // TCP 连接数
-	ConnsUDP       int             `json:"conns_udp"` // UDP 会话数
-	Weight         int             `json:"weight"`    // 出口节点实际生效的权重
-	Online         bool            `json:"online"`
-	Terminal       bool            `json:"terminal"`
-	LastSeen       time.Time       `json:"last_seen"`
-	Status         json.RawMessage `json:"status"`
-	ServiceName    string          `json:"service_name,omitempty"`
-	ServerIP       string          `json:"server_ip,omitempty"`
-	Uninstalling   bool            `json:"uninstalling,omitempty"`
-	UninstallError string          `json:"uninstall_error,omitempty"`
+	UninstallEnabled bool            `json:"uninstall_enabled,omitempty"`
+	RestartEnabled   bool            `json:"restart_enabled,omitempty"`
+	UpgradeEnabled   bool            `json:"upgrade_enabled,omitempty"`
+	HotBlock         string          `json:"hot_block,omitempty"`
+	CapacityMbps     int             `json:"capacity_mbps,omitempty"`
+	Ports            map[string]int  `json:"ports,omitempty"`
+	ID               uint            `json:"id"`
+	Name             string          `json:"name"`
+	Note             string          `json:"note"` // 管理员给这台机器写的备注
+	IP               string          `json:"ip"`
+	IP6              string          `json:"ip6"`
+	Version          string          `json:"version"`
+	Conns            int             `json:"conns"`     // TCP 连接数 + UDP 会话数
+	ConnsTCP         int             `json:"conns_tcp"` // TCP 连接数
+	ConnsUDP         int             `json:"conns_udp"` // UDP 会话数
+	Weight           int             `json:"weight"`    // 出口节点实际生效的权重
+	Online           bool            `json:"online"`
+	Terminal         bool            `json:"terminal"`
+	LastSeen         time.Time       `json:"last_seen"`
+	Status           json.RawMessage `json:"status"`
+	ServiceName      string          `json:"service_name,omitempty"`
+	ServerIP         string          `json:"server_ip,omitempty"`
+	Uninstalling     bool            `json:"uninstalling,omitempty"`
+	UninstallError   string          `json:"uninstall_error,omitempty"`
 }
 
 func statusRow(n *Node, admin bool) nodeRow {
@@ -244,8 +273,30 @@ func statusRow(n *Node, admin bool) nodeRow {
 		nr.Status = json.RawMessage("null")
 	}
 	if !admin {
+		nr.Note = ""
+		var publicStats struct {
+			historyStats
+			CPUs    int     `json:"cpus"`
+			Load    float64 `json:"load"`
+			Uptime  int64   `json:"uptime"`
+			RXTotal uint64  `json:"net_rx_total"`
+			TXTotal uint64  `json:"net_tx_total"`
+			SyncMS  float64 `json:"panel_sync_ms,omitempty"`
+		}
+		if len(nr.Status) > 0 && string(nr.Status) != "null" && json.Unmarshal(nr.Status, &publicStats) == nil {
+			nr.Status, _ = json.Marshal(publicStats)
+		} else {
+			nr.Status = json.RawMessage("null")
+		}
 		nr.IP, nr.IP6 = "", "" // 节点地址只给管理员看
-	} else if nc := getNodeConnection(n.ID); nr.Online && nc != nil && nc.serviceName != "" {
+	} else if nc := getNodeConnection(n.ID); nr.Online && nc != nil {
+		if o := nc.service.snapshot(); o.fresh(time.Now().Unix()) {
+			nr.RestartEnabled, nr.UpgradeEnabled, nr.HotBlock = o.RestartEnabled, o.UpgradeEnabled, o.HotBlock
+			nr.UninstallEnabled = o.UninstallEnabled && nc.serviceName != ""
+		}
+		if !nr.UninstallEnabled {
+			return nr
+		}
 		nr.ServiceName, nr.ServerIP = nc.serviceName, n.IP
 	}
 	return nr

@@ -10,6 +10,7 @@ import {
   timeLabel, TimeWindow,
 } from './historyMetrics'
 import { readCatalog, readHistory, useHistoryRequest } from './useHistory'
+import { usePerformanceMode } from './usePerformanceMode'
 import { operationsLink, schedulingLink } from './schedulingMetrics'
 import './history.css'
 
@@ -57,11 +58,12 @@ export default function History() {
   const period = parseWindow(params)
   const range = 'range' in period ? period.range : undefined
   const polling = auto && !!range
+  const { intervals } = usePerformanceMode()
   const catalog = useHistoryRequest('/admin/history/catalog', readCatalog, polling, 60000)
   const { nodes } = catalog.data ?? empty
   const { node, choices, route, problem } = selectHistory(catalog.data ?? empty, params)
   const query = historyParams(node?.id, route, period)
-  const history = useHistoryRequest(node ? '/admin/history?' + query : '', readHistory, polling, 10000)
+  const history = useHistoryRequest(node ? '/admin/history?' + query : '', readHistory, polling, intervals.history)
   const data = history.data
   const selection = route ?? (node?.type === 'out'
     ? { group_id: node.group_id, target_id: node.id } : { source_id: node?.id })
@@ -105,7 +107,7 @@ export default function History() {
         <div className="hm-controls">
           {data && <span className="hm-muted">更新于 {timeLabel(data.now, false, true)}</span>}
           {range ? <label className="hm-row"><Switch size="small" aria-label="自动刷新" checked={auto}
-            onChange={(on) => { setAuto(on); if (on) refresh() }} />每 10 秒刷新</label>
+            onChange={(on) => { setAuto(on); if (on) refresh() }} />每 {intervals.history / 1000} 秒刷新</label>
             : <Button size="small" type="link" onClick={() => changeTime(initialWindow)}>回到最近 15 分钟</Button>}
           <Button disabled={busy} icon={<ReloadOutlined spin={busy} />} onClick={refresh}>刷新</Button>
         </div>

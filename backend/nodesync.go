@@ -13,7 +13,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const syncInterval = 20 // 秒
@@ -65,6 +64,7 @@ type syncReq struct {
 }
 
 type syncOut struct {
+	NonceHello   bool           `json:"nonce_hello,omitempty"`
 	Schedule     string         `json:"schedule,omitempty"`
 	NodeIDs      []uint         `json:"node_ids,omitempty"`
 	CapacityMbps []int          `json:"capacity_mbps,omitempty"`
@@ -102,6 +102,7 @@ type syncFilter struct {
 }
 
 type syncRule struct {
+	PublicOnly   bool   `json:"public_only,omitempty"`
 	TLSFromGroup uint   `json:"tls_from_group,omitempty"` // 此规则允许的上一跳节点组
 	SmartBind    bool   `json:"udp_smart_bind,omitempty"`
 	OriginTLS    bool   `json:"origin_tls,omitempty"`
@@ -165,7 +166,7 @@ func authenticateNode(c *gin.Context, g *DeviceGroup) bool {
 	tok := bearer(c)
 	if tok != "" {
 		err := db.WithContext(c.Request.Context()).First(g, "token = ?", tok).Error
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
+		if !errors.Is(err, gorm.ErrRecordNotFound) && (err != nil || g.Token == tok) {
 			return !nodeDBFail(c, err)
 		}
 	}
@@ -175,6 +176,10 @@ func authenticateNode(c *gin.Context, g *DeviceGroup) bool {
 	}
 	fail(c, 401, "对接密钥无效")
 	return false
+}
+
+func supportsProtectedRules(version string) bool {
+	return version == "0.24.1-dev" || newerNodeVersion(version, "0.24.1-dev")
 }
 
 // handleNodeSync 是节点与面板之间的主要接口：
@@ -195,7 +200,7 @@ func handleNodeSync(c *gin.Context) {
 		return
 	}
 	receipt, validTraffic := parseTrafficID(g.ID, req.UID, req.TrafficID)
-	if !validTraffic {
+	if !validTraffic || !validDeltas(req.Traffic) {
 		fail(c, 422, "无效的流量批次编号")
 		return
 	}
@@ -236,45 +241,50 @@ func handleNodeSync(c *gin.Context) {
 	}
 	q := db.WithContext(c.Request.Context())
 	var node Node
-	if nodeDBFail(c, q.Where(Node{GroupID: g.ID, UID: req.UID}).FirstOrCreate(&node).Error) {
-		return
-	}
-	previous := node
-	node.TLSSPKI = req.TLSSPKI
-	node.PortReport, node.DirectPort, node.WSPort, node.TLSPort = req.PortReport, req.DirectPort, req.WSPort, req.TLSPort
-	node.Name, node.Version, node.Advertise = req.Name, req.Version, req.Advertise
-	node.IP, node.Conns, node.LastSeen = nodeIP(c.ClientIP(), req.IPv4), req.Conns, time.Now()
-	node.TunnelPort, node.Weight, node.RevPort = req.TunnelPort, req.Weight, req.RevPort
-	node.UDPPort, node.ReverseOverride = req.UDPPort, override
-	if req.PortReport {
-		node.TunnelPort = node.transportPort(tunnelProto(&g))
-	}
-	node.ConnsUDP = min(max(req.ConnsUDP, 0), req.Conns)
-	node.IP6 = ""
-	if ip := net.ParseIP(req.IPv6); ip != nil && ip.To4() == nil {
-		node.IP6 = ip.String()
-	}
-	// 只更新已有记录。卸载回报和最后一次心跳并发时，心跳不能重新插入已删除的记录。
-	// 写入指纹时再次约束对接密钥，避免密钥重置前已开始的旧请求重新登记。
-	validGroup := q.Model(&DeviceGroup{}).Select("1").Where("id = ? AND token = ?", g.ID, tok)
-	saved := q.Model(&node).Where("EXISTS (?)", validGroup).Select("*").Omit("ID", "PanelWeight", "CapacityMbps", "Note").Updates(&node)
-	if nodeDBFail(c, saved.Error) {
-		return
-	}
-	if saved.RowsAffected == 0 {
-		// MySQL 对内容没有变化的更新也可能返回零。
-		var count int64
-		if nodeDBFail(c, q.Model(&Node{}).Where("id = ? AND EXISTS (?)", node.ID, validGroup).Count(&count).Error) {
-			return
+	var previous Node
+	saveErr := q.Transaction(func(q *gorm.DB) error {
+		if err := registerNode(q, &g, req.UID, &node); err != nil {
+			return err
 		}
-		if count == 0 {
-			if !panelCluster.ready() {
-				nodeDBFail(c, errLostLease)
-				return
+		previous = node
+		node.TLSSPKI = req.TLSSPKI
+		node.PortReport, node.DirectPort, node.WSPort, node.TLSPort = req.PortReport, req.DirectPort, req.WSPort, req.TLSPort
+		node.Name, node.Version, node.Advertise = req.Name, req.Version, req.Advertise
+		node.IP, node.Conns, node.LastSeen = nodeIP(c.ClientIP(), req.IPv4), req.Conns, time.Now()
+		node.TunnelPort, node.Weight, node.RevPort = req.TunnelPort, req.Weight, req.RevPort
+		node.UDPPort, node.ReverseOverride = req.UDPPort, override
+		if req.PortReport {
+			node.TunnelPort = node.transportPort(tunnelProto(&g))
+		}
+		node.ConnsUDP = min(max(req.ConnsUDP, 0), req.Conns)
+		node.IP6 = ""
+		if ip := net.ParseIP(req.IPv6); ip != nil && ip.To4() == nil {
+			node.IP6 = ip.String()
+		}
+		// 只更新已有记录。卸载回报和最后一次心跳并发时，心跳不能重新插入已删除的记录。
+		// 写入指纹时再次约束对接密钥，避免密钥重置前已开始的旧请求重新登记。
+		validGroup := q.Model(&DeviceGroup{}).Select("1").Where("id = ? AND token = ?", g.ID, tok)
+		saved := q.Model(&node).Where("EXISTS (?)", validGroup).Select("*").Omit("ID", "PanelWeight", "CapacityMbps", "Note").Updates(&node)
+		if saved.Error != nil {
+			return saved.Error
+		}
+		if saved.RowsAffected == 0 {
+			var count int64
+			if err := q.Model(&Node{}).Where("id = ? AND EXISTS (?)", node.ID, validGroup).Count(&count).Error; err != nil {
+				return err
 			}
-			fail(c, 401, "节点已删除或对接密钥已变更")
-			return
+			if count == 0 {
+				return errNodeRevoked
+			}
 		}
+		return nil
+	})
+	if errors.Is(saveErr, errNodeRevoked) && panelCluster.ready() {
+		fail(c, 401, "节点登记或对接密钥已撤销")
+		return
+	}
+	if nodeDBFail(c, saveErr) {
+		return
 	}
 	if nodeRouteChanged(&g, &previous, &node) {
 		nudgeAll()
@@ -303,7 +313,7 @@ func handleNodeSync(c *gin.Context) {
 	} // 旧节点或控制连接尚未建立
 	if g.Type != GroupIn && g.Type != GroupOut {
 		// 仅监控（以及没有节点的链式出口）：只收探针数据
-		respondNodeSync(c, node.ID, lv, &resp)
+		respondNodeSync(c, &g, &node, lv, &resp)
 		return
 	}
 
@@ -338,16 +348,28 @@ func handleNodeSync(c *gin.Context) {
 	if lv.Routes != nil && len(lv.Routes.allowed) > 0 && (!req.Heartbeat || !nodeConnected(node.ID)) {
 		resp.Interval = 5
 	}
-	respondNodeSync(c, node.ID, lv, &resp)
+	respondNodeSync(c, &g, &node, lv, &resp)
 }
 
-func respondNodeSync(c *gin.Context, nodeID uint, lv nodeLive, resp *syncResp) {
+func respondNodeSync(c *gin.Context, g *DeviceGroup, node *Node, lv nodeLive, resp *syncResp) {
+	// 结算和构建配置时可能有并发卸载、重置或清理。区分临时丢失与明确撤权。
+	var current DeviceGroup
+	err := db.WithContext(c.Request.Context()).Select("device_groups.token").
+		Joins("JOIN nodes ON nodes.group_id=device_groups.id").
+		Where("nodes.id=? AND nodes.uid=? AND device_groups.id=?", node.ID, node.UID, g.ID).Take(&current).Error
+	if nodeDBFail(c, err) {
+		return
+	}
+	if current.Token != g.Token && panelCluster.ready() {
+		fail(c, 401, "对接密钥已撤销")
+		return
+	}
 	// 请求期间可能发生切主，过期的进程不能将旧配置恢复给节点。
 	if !panelCluster.ready() {
 		nodeDBFail(c, errLostLease)
 		return
 	}
-	setLive(nodeID, lv)
+	setLive(node.ID, lv)
 	c.JSON(200, resp)
 }
 
@@ -504,7 +526,7 @@ func (resp *syncResp) buildRules(tx *gorm.DB, req *syncReq, node *Node, g Device
 	}
 	group := func(id uint) *DeviceGroup { return groups[id] }
 	for _, r := range rules {
-		if r.TLSUnsupported {
+		if r.TLSUnsupported || r.PublicOnly && !supportsProtectedRules(req.Version) {
 			continue
 		}
 		u := users[r.UserID]
@@ -526,10 +548,10 @@ func (resp *syncResp) buildRules(tx *gorm.DB, req *syncReq, node *Node, g Device
 				continue
 			}
 		}
-		if in == nil || checkRulePerm(u, in, out) != nil {
+		if in == nil || checkRulePath(u, in, out, path) != nil {
 			continue
 		}
-		if g.Type == GroupOut && g.OwnerID != 0 && g.ID != r.OutGroupID && checkRulePerm(u, in, &g) != nil {
+		if g.Type == GroupOut && !chain && g.ID != r.OutGroupID && checkRulePerm(u, in, &g) != nil {
 			continue // 备用个人出口也必须满足该入口的访问限制。
 		}
 		ic := in.cfg()
@@ -539,7 +561,7 @@ func (resp *syncResp) buildRules(tx *gorm.DB, req *syncReq, node *Node, g Device
 		if (ic.TLSInboundPolicy > 0 && r.TLS == nil) || (ic.TLSInboundPolicy == 2 && !u.Admin) {
 			continue
 		}
-		sr := syncRule{ID: r.ID, Targets: strings.Split(r.Targets, "\n"), LB: r.LB, MaxFail: ic.MaxFail, FailTimeout: ic.FailTimeoutSec}
+		sr := syncRule{PublicOnly: r.PublicOnly, UserID: u.ID, SendPP: r.SendPP, ID: r.ID, Targets: strings.Split(r.Targets, "\n"), LB: r.LB, MaxFail: ic.MaxFail, FailTimeout: ic.FailTimeoutSec}
 		if r.TLS != nil {
 			sr.OriginTLS, sr.OriginName = r.TLS.OriginTLS, r.TLS.OriginName
 		}
@@ -559,7 +581,7 @@ func (resp *syncResp) buildRules(tx *gorm.DB, req *syncReq, node *Node, g Device
 			if out != nil {
 				var backup *DeviceGroup
 				if !chain && out.FailoverGroupID != 0 {
-					if fb := group(out.FailoverGroupID); validFallback(out, fb) && (fb.OwnerID == 0 || checkRulePerm(u, in, fb) == nil) {
+					if fb := group(out.FailoverGroupID); validFallback(out, fb) && checkRulePerm(u, in, fb) == nil {
 						backup = fb
 					}
 				}
@@ -782,6 +804,12 @@ func outInfo(tx *gorm.DB, g *DeviceGroup, preferV6 bool) (*syncOut, error) {
 		if port == 0 {
 			continue
 		}
+		if len(o.Addrs) == 0 {
+			o.NonceHello = true
+		}
+		if !supportsProtectedRules(n.Version) {
+			o.NonceHello = false
+		}
 		o.Addrs = append(o.Addrs, net.JoinHostPort(host, strconv.Itoa(port)))
 		o.Weights = append(o.Weights, n.weight())
 		o.NodeIDs = append(o.NodeIDs, n.ID)
@@ -800,89 +828,4 @@ func outInfo(tx *gorm.DB, g *DeviceGroup, preferV6 bool) (*syncOut, error) {
 		}
 	}
 	return o, nil
-}
-
-// recordTraffic 记账：
-//   - 规则流量、每日统计只取入口上报的实际流量
-//   - 用户已用流量 = 入口实际流量*入口倍率 + 出口实际流量*出口倍率
-func writeTraffic(db *gorm.DB, g *DeviceGroup, traffic map[uint]int64) error {
-	var loadErr error
-	loadGroup := func(id uint) *DeviceGroup {
-		if id == 0 {
-			return nil
-		}
-		var x DeviceGroup
-		if err := db.First(&x, id).Error; err != nil {
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				loadErr = err
-			}
-			return nil
-		}
-		return &x
-	}
-	today := time.Now().Format("2006-01-02")
-	var total int64
-	for id, d := range traffic {
-		if d <= 0 {
-			continue
-		}
-		var r Rule
-		if err := db.First(&r, id).Error; err != nil {
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-			continue
-		}
-		if g.Type == GroupIn && r.InGroupID != g.ID {
-			continue
-		}
-		ratio := g.Ratio
-		if g.Type != GroupIn {
-			// 出口侧：必须是这条规则链路上的一跳，或（非链式时）某一跳的故障转移组
-			out := loadGroup(r.OutGroupID)
-			path := outPath(out, loadGroup)
-			if loadErr != nil {
-				return loadErr
-			}
-			chain := out != nil && out.Type == GroupChain
-			if g.Type != GroupOut || g.OwnerID != 0 && g.OwnerID != r.UserID || !pathServedBy(path, g, !chain) {
-				continue
-			}
-			if chain {
-				// 链式出口按链式出口本身的倍率计费一次（取第一跳的上报），忽略各跳自己的倍率
-				ratio = 0
-				if path[0].ID == g.ID {
-					ratio = out.Ratio
-				}
-			}
-		}
-		total += d
-		if err := db.Model(&User{}).Where("id = ?", r.UserID).
-			Update("traffic_used", gorm.Expr("traffic_used + ?", int64(float64(d)*ratio))).Error; err != nil {
-			return err
-		}
-		if g.Type == GroupIn {
-			if err := db.Model(&Rule{}).Where("id = ?", r.ID).
-				UpdateColumn("traffic_used", gorm.Expr("traffic_used + ?", d)).Error; err != nil {
-				return err
-			}
-			if err := db.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "date"}, {Name: "user_id"}},
-				DoUpdates: clause.Assignments(map[string]any{"bytes": gorm.Expr("traffic_dailies.bytes + ?", d)}),
-			}).Create(&TrafficDaily{Date: today, UserID: r.UserID, Bytes: d}).Error; err != nil {
-				return err
-			}
-			if err := db.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "date"}, {Name: "group_id"}},
-				DoUpdates: clause.Assignments(map[string]any{"bytes": gorm.Expr("group_traffic_dailies.bytes + ?", d)}),
-			}).Create(&GroupTrafficDaily{Date: today, GroupID: g.ID, Bytes: d}).Error; err != nil {
-				return err
-			}
-		}
-	}
-	if total > 0 {
-		return db.Model(&DeviceGroup{}).Where("id = ?", g.ID).
-			Update("traffic_used", gorm.Expr("traffic_used + ?", total)).Error
-	}
-	return nil
 }

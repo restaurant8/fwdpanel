@@ -139,7 +139,9 @@ func TestPanelMoveProxyPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &control{url: moveSource, token: moveToken}
+	// 永久迁移不必等待旧工作进程排空。
+	c := handoffFixture(t, "success")
+	c.token = moveToken
 	ctx, _ := c.controlAttempt()
 	req := syncReq{UID: "node-A", PanelURL: a.origin, Traffic: map[uint]int64{4: 15}, TrafficID: "must-not-leak"}
 	resp := syncResp{Type: "in", PanelMove: move}

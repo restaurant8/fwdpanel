@@ -114,7 +114,7 @@ func probeRoute(r *route, start, deadline time.Time) (time.Duration, error) {
 		return 0, err
 	}
 	defer c.Close()
-	err = muxHandshake(c, r.out.Key, deadline)
+	err = sendMuxHandshake(c, r.out.Key, deadline, r.out.signPlaintext())
 	return time.Since(start), err
 }
 

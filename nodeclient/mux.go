@@ -39,27 +39,45 @@ func muxSig(key string, ts int64) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func verifyMux(line, key string) bool {
+func muxNonceSig(key string, ts int64, nonce string) string {
+	m := hmac.New(sha256.New, []byte(key))
+	fmt.Fprintf(m, "mux2|%d|%s", ts, nonce)
+	return hex.EncodeToString(m.Sum(nil))
+}
+func verifyMux(line, key string, required bool) bool {
 	f := strings.Fields(line)
-	if len(f) != 3 || key == "" {
+	if (len(f) != 3 && len(f) != 4) || key == "" || f[0] != "MUX" {
 		return false
 	}
 	ts, err := strconv.ParseInt(f[1], 10, 64)
 	if d := time.Now().Unix() - ts; err != nil || d > helloMaxSkew || d < -helloMaxSkew {
 		return false
 	}
-	return hmac.Equal([]byte(muxSig(key, ts)), []byte(f[2]))
+	if len(f) == 4 {
+		return hmac.Equal([]byte(muxNonceSig(key, ts, f[2])), []byte(f[3])) && plaintextNonces.accept(f[2], ts)
+	}
+	return !required && hmac.Equal([]byte(muxSig(key, ts)), []byte(f[2]))
 }
 
 // 同一拨号的等待者只退回连接预留，不重复计一次失败。
 var errSharedMuxDial = errors.New("已有同一复用拨号失败")
 
 func muxHandshake(c net.Conn, key string, deadline time.Time) error {
+	return sendMuxHandshake(c, key, deadline, false)
+}
+func sendMuxHandshake(c net.Conn, key string, deadline time.Time, nonce bool) error {
 	ts := time.Now().Unix()
 	if err := c.SetDeadline(deadline); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(c, "MUX %d %s\n", ts, muxSig(key, ts)); err != nil {
+	var err error
+	if nonce {
+		n := freshNonce()
+		_, err = fmt.Fprintf(c, "MUX %d %s %s\n", ts, n, muxNonceSig(key, ts, n))
+	} else {
+		_, err = fmt.Fprintf(c, "MUX %d %s\n", ts, muxSig(key, ts))
+	}
+	if err != nil {
 		return err
 	}
 	reply, err := readTunnelReply(c, 256)
@@ -249,7 +267,7 @@ func (e *muxEntry) connect(ctx context.Context, p *muxDial, out *outCfg, id rout
 	if err == nil {
 		deadline, _ := ctx.Deadline()
 		stop := context.AfterFunc(ctx, func() { c.Close() })
-		err = muxHandshake(c, out.Key, deadline)
+		err = sendMuxHandshake(c, out.Key, deadline, out.signPlaintext())
 		if !stop() && err == nil {
 			err = ctx.Err()
 		}

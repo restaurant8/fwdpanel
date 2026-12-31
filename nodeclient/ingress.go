@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"hash/fnv"
 	"io"
@@ -29,6 +30,9 @@ type ruleListener struct {
 	rr       atomic.Uint64
 	loadMu   sync.Mutex
 	loads    map[string]int
+	pending  atomic.Int64
+	ctx      context.Context
+	cancel   context.CancelFunc
 	active   atomic.Int64 // 当前连接数（含 UDP 会话）
 
 	mu     sync.Mutex
@@ -78,6 +82,7 @@ func (in *ingress) apply(rules []ruleCfg) {
 func (in *ingress) applyListeners(rules []ruleCfg) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	rules = slices.Clone(rules)
 	watchReverse(rules)
 	want := map[uint]*ruleCfg{}
 	var smart []string
@@ -89,7 +94,7 @@ func (in *ingress) applyListeners(rules []ruleCfg) {
 		want[rules[i].ID] = &rules[i]
 	}
 	for id, l := range in.ls {
-		if c, ok := want[id]; !ok || c.ListenPort != l.port || c.Proto != l.proto || tlsModeOf(c) != l.tlsMode {
+		if c, ok := want[id]; !ok || c.ListenPort != l.port || c.Proto != l.proto || tlsModeOf(c) != l.tlsMode || revokedIngress(l.cfg.Load(), c) {
 			l.close()
 			delete(in.ls, id)
 			log.Printf("规则 #%d 已停止 (端口 %d)", id, l.port)
@@ -100,6 +105,7 @@ func (in *ingress) applyListeners(rules []ruleCfg) {
 		if !ok {
 			l = &ruleListener{id: id, port: c.ListenPort, proto: c.Proto, tlsMode: tlsModeOf(c), in: in,
 				conns: map[io.Closer]struct{}{}}
+			l.ctx, l.cancel = context.WithCancel(context.Background())
 			in.ls[id] = l
 		}
 		var udpHosts []string
@@ -236,10 +242,30 @@ func (l *ruleListener) listen() {
 			defer l.lostBinding(h, ln, nil)
 			defer l.in.accepting.Done()
 			generation.wait()
+			var delay time.Duration
 			for {
 				c, err := ln.Accept()
 				if err != nil {
+					if retryListen(err, &delay) {
+						continue
+					}
 					return
+				}
+				delay = 0
+				cfg := l.cfg.Load()
+				if cfg.AcceptPP || cfg.TLS != nil {
+					ip := peerAddr(c)
+					if n := l.pending.Add(1); (cfg.ConnLimit > 0 && n+l.active.Load() > int64(cfg.ConnLimit)) || !entryHandshakes.acquire(ip) {
+						l.pending.Add(-1)
+						c.Close()
+						continue
+					}
+					l.in.handling.Add(1)
+					go func() {
+						defer l.in.handling.Add(-1)
+						l.handlePending(c, func() { l.pending.Add(-1); entryHandshakes.release(ip) })
+					}()
+					continue
 				}
 				l.in.handling.Add(1)
 				go func() { defer l.in.handling.Add(-1); l.handle(c) }()
@@ -288,10 +314,19 @@ func (l *ruleListener) close() {
 	}
 	l.mu.Lock()
 	l.closed = true
-	for c := range l.conns {
-		c.Close()
+	if l.cancel != nil {
+		l.cancel()
 	}
+	conns := l.conns
+	l.conns = nil
 	l.mu.Unlock()
+	for c := range conns {
+		if n, ok := c.(net.Conn); ok {
+			abortConn(n)
+		} else {
+			c.Close()
+		}
+	}
 }
 
 func (l *ruleListener) track(c io.Closer) bool {
@@ -300,6 +335,9 @@ func (l *ruleListener) track(c io.Closer) bool {
 	if l.closed {
 		c.Close()
 		return false
+	}
+	if l.ctx == nil {
+		l.ctx, l.cancel = context.WithCancel(context.Background())
 	}
 	l.conns[c] = struct{}{}
 	return true
@@ -311,7 +349,13 @@ func (l *ruleListener) untrack(c io.Closer) {
 	l.mu.Unlock()
 }
 
-func (l *ruleListener) handle(raw net.Conn) {
+func (l *ruleListener) handle(raw net.Conn) { l.handlePending(raw, nil) }
+func (l *ruleListener) handlePending(raw net.Conn, release func()) {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if !l.track(raw) {
 		return
 	}
@@ -327,16 +371,20 @@ func (l *ruleListener) handle(raw net.Conn) {
 			raw.Close()
 			return
 		}
-		if s != "" {
+		if s != "" && trustedProxy(src) {
 			src = s
 		}
 	}
 	if cfg.TLS == nil {
+		if release != nil {
+			release()
+			release = nil
+		}
 		l.forward(raw, raw, src)
 		return
 	}
 
-	if cfg.Filter != nil && suffixMatch(cfg.Filter.BlockedProtocol, "tls") {
+	if cfg.Filter != nil && cfg.Filter.blocks("tls") {
 		raw.Close()
 		return
 	}
@@ -352,6 +400,10 @@ func (l *ruleListener) handle(raw net.Conn) {
 	if !cfg.TLS.allows(sni, c.ConnectionState().NegotiatedProtocol) {
 		raw.Close()
 		return
+	}
+	if release != nil {
+		release()
+		release = nil
 	}
 	l.forward(c, raw, src)
 }
@@ -398,7 +450,11 @@ func (l *ruleListener) forward(c, raw net.Conn, src string) {
 	if cfg.TLS != nil {
 		up = filterResponse(up, cfg.TLS.Shape, ip)
 	}
-	relay(c, up, l.id, l.lims(cfg))
+	ctx := l.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	relayContext(ctx, c, up, l.id, l.lims(cfg), &tcpConns)
 }
 
 // admit 检查连接数限制和 IP 数限制（用户级、规则级）。放行时返回一个用完后要调用的释放函数。
@@ -488,7 +544,7 @@ func (l *ruleListener) reserveTarget(cfg *ruleCfg, target string) func() {
 // 只在需要发送 Proxy Protocol 时用到。
 func dialTarget(cfg *ruleCfg, target, src, dst string) (net.Conn, error) {
 	if cfg.Out == nil {
-		c, err := dialOut("tcp", target, dialTimeout)
+		c, err := dialRuleTarget(context.Background(), "tcp", target, cfg.PublicOnly)
 		if err == nil && cfg.SendPP > 0 && src != "" {
 			if _, err = c.Write(ppHeader(cfg.SendPP, src, dst)); err != nil {
 				c.Close()
@@ -508,7 +564,13 @@ func dialTarget(cfg *ruleCfg, target, src, dst string) (net.Conn, error) {
 
 func (l *ruleListener) connect(cfg *ruleCfg, src, dst string) (net.Conn, func(), error) {
 	if cfg.Out == nil && cfg.LB == "failover" && len(cfg.Targets) > 1 && !cfg.OriginTLS && cfg.SendPP == 0 {
-		c, err := connectStandby(cfg, dialOutContext, standbyDelay)
+		dial := dialOutContext
+		if cfg.PublicOnly {
+			dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialDestination(ctx, network, addr, true)
+			}
+		}
+		c, err := connectStandby(cfg, dial, standbyDelay)
 		return c, nil, err
 	}
 	var lastErr error = errors.New("没有可用的目标")

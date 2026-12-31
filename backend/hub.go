@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -46,29 +47,40 @@ type ctlMsg struct {
 }
 
 type wsPeer struct {
-	ws *websocket.Conn
-	mu sync.Mutex
+	userID  uint
+	session string
+	ws      *websocket.Conn
+	mu      sync.Mutex
 }
 
 func (p *wsPeer) send(m ctlMsg) error {
+	_, err := p.sendWhen(m, nil)
+	return err
+}
+
+func (p *wsPeer) sendWhen(m ctlMsg, allowed func() bool) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if allowed != nil && !allowed() {
+		return false, nil
+	}
 	if !panelCluster.ready() {
-		return http.ErrServerClosed
+		return true, http.ErrServerClosed
 	}
 	p.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	return p.ws.WriteJSON(m)
+	return true, p.ws.WriteJSON(m)
 }
 
 type nodeConn struct {
 	service serviceSession
 	wsPeer
-	nodeID      uint
-	groupID     uint
-	serviceName string
-	panelHost   string
-	tmu         sync.Mutex
-	terms       map[string]*wsPeer // 终端会话 ID -> 管理员浏览器
+	nodeID         uint
+	groupID        uint
+	serviceName    string
+	credentialHash string
+	panelHost      string
+	tmu            sync.Mutex
+	terms          map[string]*wsPeer // 终端会话 ID -> 管理员浏览器
 }
 
 func (nc *nodeConn) term(sid string) *wsPeer {
@@ -117,8 +129,14 @@ func pruneStaleLive(now time.Time) {
 func setLive(id uint, l nodeLive) {
 	l.lastSync = time.Now()
 	liveMu.Lock()
+	previous := live[id]
 	live[id] = l
 	liveMu.Unlock()
+	if previous.Terminal && !l.Terminal {
+		if nc := getNodeConnection(id); nc != nil {
+			nc.closeTerminals(0, "")
+		}
+	}
 }
 
 func getLive(id uint) nodeLive {
@@ -178,7 +196,10 @@ func handleNodeWS(c *gin.Context) {
 		return
 	}
 	err := db.WithContext(c.Request.Context()).First(&node, "group_id = ? AND uid = ?", g.ID, uid).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, gorm.ErrRecordNotFound) && probe != "" && backupWSTarget(c.GetHeader("X-Node-Check-Mode"), c.Request.Host) {
+		err = checkRegistration(db.WithContext(c.Request.Context()), &g, uid)
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && node.ID != 0 && node.UID != uid) {
 		fail(c, 404, "节点尚未同步过")
 		return
 	}
@@ -205,7 +226,7 @@ func handleNodeWS(c *gin.Context) {
 	}
 	defer ws.Close()
 	ws.SetReadLimit(1 << 20)
-	nc := &nodeConn{wsPeer: wsPeer{ws: ws}, nodeID: node.ID, groupID: g.ID, panelHost: c.Request.Host, terms: map[string]*wsPeer{}}
+	nc := &nodeConn{wsPeer: wsPeer{ws: ws}, nodeID: node.ID, groupID: g.ID, credentialHash: uninstallTokenHash(g.Token), panelHost: c.Request.Host, terms: map[string]*wsPeer{}}
 	if service := c.GetHeader("X-Node-Service"); serviceNameRE.MatchString(service) {
 		nc.serviceName = service
 	}
@@ -222,15 +243,15 @@ func handleNodeWS(c *gin.Context) {
 			delete(hub, node.ID)
 		}
 		hubMu.Unlock()
-		// 节点掉线，结束它身上所有的终端会话
-		nc.tmu.Lock()
-		for _, b := range nc.terms {
-			b.send(ctlMsg{T: "exit", D: "节点连接已断开"})
-			b.ws.Close()
-		}
-		nc.terms = map[string]*wsPeer{}
-		nc.tmu.Unlock()
+		nc.closeTerminals(0, "")
 	}()
+	// 若在鉴权和挂入 hub 之间发生密钥重置或节点删除，不能留下一个漏掉 kickGroup 的旧控制连接。
+	var current DeviceGroup
+	if db.WithContext(c.Request.Context()).Select("device_groups.id", "device_groups.token").
+		Joins("JOIN nodes ON nodes.group_id = device_groups.id").
+		Where("nodes.id = ? AND device_groups.id = ? AND nodes.uid = ?", node.ID, g.ID, uid).Take(&current).Error != nil || current.Token != g.Token {
+		return
+	}
 
 	for {
 		ws.SetReadDeadline(time.Now().Add(70 * time.Second))
@@ -242,13 +263,13 @@ func handleNodeWS(c *gin.Context) {
 		case "rollout_ack":
 			if getNodeConnection(node.ID) == nc {
 				if err := receiveRolloutAck(db, nc, m, time.Now().Unix()); err != nil {
-					log.Printf("节点 #%d 升级回执保存失败: %v", node.ID, err)
+					log.Printf("节点 #%d 升级回执保存失败", node.ID)
 				}
 			}
 		case "service", "service_ack":
 			if getNodeConnection(node.ID) == nc {
 				if err := receiveService(db, nc, m, time.Now().Unix()); err != nil {
-					log.Printf("保存节点 #%d 运维回报失败: %v", node.ID, err)
+					log.Printf("保存节点 #%d 运维回报失败", node.ID)
 				}
 			}
 		case "routes":
@@ -273,7 +294,9 @@ func handleNodeWS(c *gin.Context) {
 			}
 		case "out":
 			if b := nc.term(m.SID); b != nil {
-				b.send(ctlMsg{T: "out", D: m.D})
+				if b.send(ctlMsg{T: "out", D: m.D}) != nil {
+					b.ws.Close()
+				}
 			}
 		case "diag_result":
 			diagMu.Lock()
@@ -295,68 +318,164 @@ func handleNodeWS(c *gin.Context) {
 	}
 }
 
-// handleAdminTerminal 把管理员浏览器接到节点上的一个 shell。
-// 浏览器的第一条消息必须是 {t:"auth", token, cols, rows}。
+// 在锁外关闭浏览器，唤醒阻塞的 ReadJSON；终端处理函数统一负责向节点发送 close。
+func (nc *nodeConn) closeTerminals(uid uint, token string) {
+	nc.tmu.Lock()
+	var peers []*wsPeer
+	for sid, b := range nc.terms {
+		if (uid == 0 || b.userID == uid) && (token == "" || b.session == token) {
+			delete(nc.terms, sid)
+			peers = append(peers, b)
+		}
+	}
+	nc.tmu.Unlock()
+	for _, b := range peers {
+		b.ws.Close()
+	}
+}
+
+func revokeTerminals(uid uint, token string) {
+	hubMu.Lock()
+	conns := make([]*nodeConn, 0, len(hub))
+	for _, nc := range hub {
+		conns = append(conns, nc)
+	}
+	hubMu.Unlock()
+	for _, nc := range conns {
+		nc.closeTerminals(uid, token)
+	}
+}
+
+func terminalAuthorized(ctx context.Context, nc *nodeConn, b *wsPeer) bool {
+	if !panelCluster.ready() || getNodeConnection(nc.nodeID) != nc || !getLive(nc.nodeID).Terminal {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// 浏览器会话与探针可见性在同一次查询中检查。节点不同步时不允许继续远程管理。
+	var n int64
+	err := db.WithContext(ctx).Table("sessions").
+		Joins("JOIN users ON users.id=sessions.user_id").
+		Joins("JOIN nodes ON nodes.id=? AND nodes.group_id=?", nc.nodeID, nc.groupID).
+		Joins("JOIN device_groups ON device_groups.id=nodes.group_id").
+		Where("sessions.token=? AND sessions.user_id=? AND sessions.expire_at>?", b.session, b.userID, time.Now()).
+		Where("users.admin=? AND users.enabled=? AND COALESCE(device_groups.hide_in_status,0)<>? AND device_groups.type<>?", true, true, 2, GroupChain).Count(&n).Error
+	return err == nil && n == 1
+}
+
+// 直接退出和权限变更主动关闭；周期检查覆盖 CLI 修改、外部撤销等跨进程变更。
+func watchTerminal(ctx context.Context, nc *nodeConn, b *wsPeer, sid string) {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for i := 1; ; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if !terminalAuthorized(ctx, nc, b) || (i%5 == 0 && b.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(2*time.Second)) != nil) {
+				nc.dropTerm(sid)
+				b.ws.Close()
+				return
+			}
+		}
+	}
+}
+
 func handleAdminTerminal(c *gin.Context) {
+	id, e := strconv.ParseUint(c.Param("id"), 10, 32)
+	if e != nil || id == 0 {
+		fail(c, 404, "节点不存在")
+		return
+	}
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
 	defer ws.Close()
-	ws.SetReadLimit(1 << 20)
+	ws.SetReadLimit(4096)
 	b := &wsPeer{ws: ws}
 	deny := func(msg string) { b.send(ctlMsg{T: "exit", D: msg}) }
-
 	ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var auth ctlMsg
 	if ws.ReadJSON(&auth) != nil || auth.T != "auth" {
 		return
 	}
-	var s Session
-	var u User
-	if auth.Token == "" || db.First(&s, "token = ? AND expire_at > ?", auth.Token, time.Now()).Error != nil ||
-		db.First(&u, s.UserID).Error != nil || !u.Enabled || !u.Admin {
+	s, u, err := sessionUser(db.WithContext(c.Request.Context()), auth.Token)
+	if err != nil || !u.Admin {
 		deny("需要管理员权限")
 		return
 	}
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	hubMu.Lock()
-	nc := hub[uint(id)]
-	hubMu.Unlock()
+	nc := getNodeConnection(uint(id))
 	if nc == nil {
 		deny("节点不在线")
 		return
 	}
 	if !getLive(nc.nodeID).Terminal {
-		deny("该节点没有开启在线终端（在节点的 start.sh 里给启动命令加上 -enable-terminal 后重启服务）")
+		deny("该节点没有开启在线终端，请在节点 Linux 菜单中单独授权")
 		return
 	}
-
-	sid := randHex(8)
+	b.userID, b.session = u.ID, s.Token
+	sid := randHex(16)
 	nc.tmu.Lock()
+	if nc.terms[sid] != nil || len(nc.terms) >= 32 {
+		nc.tmu.Unlock()
+		deny("终端会话过多，请先关闭闲置窗口")
+		return
+	}
 	nc.terms[sid] = b
 	nc.tmu.Unlock()
-	defer func() {
-		nc.dropTerm(sid)
-		nc.send(ctlMsg{T: "close", SID: sid})
-	}()
-	log.Printf("管理员 %s 打开了节点 #%d 的在线终端 (来自 %s)", u.Username, nc.nodeID, c.ClientIP())
-	if nc.send(ctlMsg{T: "open", SID: sid, Cols: auth.Cols, Rows: auth.Rows}) != nil {
+	defer nc.dropTerm(sid)
+	// 先登记再核对，确保注销和登录竞态下没有遗漏的会话。
+	sent, err := nc.sendWhen(ctlMsg{T: "open", SID: sid, Cols: auth.Cols, Rows: auth.Rows}, func() bool {
+		return terminalAuthorized(c.Request.Context(), nc, b) && nc.term(sid) == b
+	})
+	if !sent {
+		deny("终端授权已失效")
+		return
+	}
+	if err != nil {
+		nc.ws.Close()
 		deny("节点连接已断开")
 		return
 	}
-
-	ws.SetReadDeadline(time.Time{})
+	log.Printf("管理员 #%d 打开节点 #%d 的在线终端，来源 %s", u.ID, nc.nodeID, c.ClientIP())
+	defer func() {
+		if nc.send(ctlMsg{T: "close", SID: sid}) != nil {
+			nc.ws.Close()
+		}
+		log.Printf("管理员 #%d 关闭节点 #%d 的在线终端", u.ID, nc.nodeID)
+	}()
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	go watchTerminal(ctx, nc, b, sid)
+	ws.SetReadLimit(1 << 20)
+	heartbeat := func(string) error {
+		deadline := time.Now().Add(70 * time.Second)
+		if s.ExpireAt.Before(deadline) {
+			deadline = s.ExpireAt
+		}
+		return ws.SetReadDeadline(deadline)
+	}
+	if heartbeat("") != nil {
+		return
+	}
+	ws.SetPongHandler(heartbeat)
+	stillOpen := func() bool {
+		return nc.term(sid) == b && time.Now().Before(s.ExpireAt) && getNodeConnection(nc.nodeID) == nc && getLive(nc.nodeID).Terminal
+	}
 	for {
 		var m ctlMsg
-		if ws.ReadJSON(&m) != nil {
+		if ws.ReadJSON(&m) != nil || nc.term(sid) != b || time.Now().After(s.ExpireAt) {
 			return
 		}
 		switch m.T {
 		case "in":
-			nc.send(ctlMsg{T: "in", SID: sid, D: base64.StdEncoding.EncodeToString([]byte(m.D))})
+			sent, err = nc.sendWhen(ctlMsg{T: "in", SID: sid, D: base64.StdEncoding.EncodeToString([]byte(m.D))}, stillOpen)
 		case "resize":
-			nc.send(ctlMsg{T: "resize", SID: sid, Cols: m.Cols, Rows: m.Rows})
+			sent, err = nc.sendWhen(ctlMsg{T: "resize", SID: sid, Cols: m.Cols, Rows: m.Rows}, stillOpen)
+		}
+		if err != nil || !sent {
+			return
 		}
 	}
 }
@@ -369,9 +488,16 @@ var (
 )
 
 type diagNode struct {
-	Node    string          `json:"node"`
-	Results json.RawMessage `json:"results"` // 节点返回的 [{target, ok, ms, err}]
-	Err     string          `json:"err,omitempty"`
+	Node    string            `json:"node"`
+	Results []diagnosedTarget `json:"results"`
+	Err     string            `json:"err,omitempty"`
+}
+
+type diagnosedTarget struct {
+	Target string `json:"target"`
+	OK     bool   `json:"ok"`
+	MS     int64  `json:"ms"`
+	Err    string `json:"err,omitempty"`
 }
 
 // handleDiagnose 让规则所在入口组的每个在线节点实际连一次目标（走真实转发路径），返回耗时。
@@ -382,6 +508,22 @@ func handleDiagnose(c *gin.Context) {
 	}
 	if r.TLSUnsupported {
 		fail(c, 400, unsupportedTLSMessage)
+		return
+	}
+	owner := me(c)
+	if owner.ID != r.UserID {
+		owner = &User{}
+		if writeFailed(c, db.First(owner, "id=?", r.UserID).Error, "规则所属用户不存在") {
+			return
+		}
+	}
+	in := loadGroup(r.InGroupID)
+	var exitGroup *DeviceGroup
+	if r.OutGroupID != 0 {
+		exitGroup = loadGroup(r.OutGroupID)
+	}
+	if !owner.usable() || r.Paused || in == nil || r.OutGroupID != 0 && exitGroup == nil || checkRulePath(owner, in, exitGroup, outPath(exitGroup, loadGroup)) != nil {
+		fail(c, 403, "规则不可用或所属用户已失去线路权限")
 		return
 	}
 	hubMu.Lock()
@@ -416,26 +558,36 @@ func handleDiagnose(c *gin.Context) {
 				return
 			}
 			select {
+			case <-c.Request.Context().Done():
+				return
 			case res := <-ch:
-				out[i].Results = json.RawMessage(res)
+				var results []diagnosedTarget
+				if len(res) > 64<<10 || json.Unmarshal([]byte(res), &results) != nil || len(results) == 0 || len(results) > 16 {
+					out[i].Err = "节点返回的诊断数据无效"
+					return
+				}
+				out[i].Results = results
 			case <-time.After(40 * time.Second):
 				out[i].Err = "等待节点返回超时"
 			}
 		}(i, nc)
 	}
 	wg.Wait()
-	// 按站点设置隐藏目标地址：1 对非管理员隐藏，2 对所有人隐藏
-	if hide := loadSite().DiagnoseHideIP; hide == 2 || (hide == 1 && !me(c).Admin) {
-		for i := range out {
-			var rs []map[string]any
-			if json.Unmarshal(out[i].Results, &rs) == nil {
-				for j := range rs {
-					rs[j]["target"] = "目标 " + strconv.Itoa(j+1)
-					if e, _ := rs[j]["err"].(string); e != "" {
-						rs[j]["err"] = "连接失败"
-					}
-				}
-				out[i].Results, _ = json.Marshal(rs)
+	// 只返回已知诊断字段。隐藏目标时同时去掉可能带地址的拨号错误。
+	var site siteSettings
+	if err := readKV(db, "site", &site); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		dbFail(c, err)
+		return
+	}
+	hide := site.DiagnoseHideIP == 2 || site.DiagnoseHideIP == 1 && !me(c).Admin
+	for i := range out {
+		for j := range out[i].Results {
+			row := &out[i].Results[j]
+			if hide {
+				row.Target = "目标 " + strconv.Itoa(j+1)
+			}
+			if row.Err != "" && (hide || !me(c).Admin) {
+				row.Err = "连接失败"
 			}
 		}
 	}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { App, Button, Card, Input, InputNumber, Modal, Popconfirm, Select, Space, Table, Typography } from 'antd'
 import { PlusOutlined, SyncOutlined } from '@ant-design/icons'
 import { AdminGroup, api } from '../api'
+import { useAuth } from '../App'
 import { NodeSetup } from '../components/NodeSetup'
 import { Reorder } from '../components/Reorder'
 import { Field } from '../components/ui'
@@ -10,7 +11,7 @@ import { groupSchedule, scheduleError, validSchedule } from '../components/sched
 import { errMsg, fmtGiB, groupJSON } from '../util'
 
 const path = '/user/egress'
-const blank = { id: 0, name: '', note: '', tunnel_proto: 'tls_simple', offline_drain: 60, failover_group_id: 0 }
+const blank = { id: 0, group_version: '', name: '', note: '', tunnel_proto: 'tls_simple', offline_drain: 60, failover_group_id: 0 }
 
 function personalConfig(text: string) {
   const config: unknown = JSON.parse(text)
@@ -20,6 +21,8 @@ function personalConfig(text: string) {
 
 export default function MyEgress() {
   const { message } = App.useApp()
+  const { user, site } = useAuth()
+  const canAdd = user.admin || user.allow_device || site.allow_user_egress
   const [groups, setGroups] = useState<AdminGroup[]>([])
   const [selected, select] = useState<React.Key[]>([])
   const [draft, edit] = useState<typeof blank>()
@@ -54,11 +57,12 @@ export default function MyEgress() {
     if (!validSchedule(config.schedule)) return message.error(scheduleError)
     const unknown = Object.keys(config).filter((key) => !['mux', 'udp_over_tcp', 'tls', 'ws', 'schedule'].includes(key))
     if (unknown.length) return message.error('个人出口不支持以下配置项 ' + unknown.join('、'))
-    return change('PUT', '/' + advanced.group.id, { config })
+    return change('PUT', `/${advanced.group.id}?v=${advanced.group.group_version || ''}`, { config })
   }
   return <Card title="设备组管理 (我的单端隧道)">
     <Space wrap style={{ marginBottom: 14 }}>
-      <Button type="primary" icon={<PlusOutlined />} onClick={() => edit(blank)}>添加设备组</Button>
+      {canAdd ? <Button type="primary" disabled={groups.length >= 5} icon={<PlusOutlined />} onClick={() => edit(blank)}>添加设备组</Button>
+        : <Typography.Text type="secondary">暂未开放新增。已有个人出口仍可管理，转发按账号和入口授权执行。</Typography.Text>}
       <Popconfirm title="清空所选设备组的流量统计？" onConfirm={() => change('POST', '/actions/reset_traffic', { ids: selected })}>
         <Button disabled={!selected.length}>清空流量</Button>
       </Popconfirm>
@@ -76,7 +80,7 @@ export default function MyEgress() {
         { title: '操作', render: (_, g) => <Space wrap>
           <NodeSetup group={g} personal />
           <Button size="small" onClick={() => edit({
-            id: g.id, name: g.name, note: g.note, tunnel_proto: g.tunnel_proto || 'tls_simple',
+            id: g.id, group_version: g.group_version || '', name: g.name, note: g.note, tunnel_proto: g.tunnel_proto || 'tls_simple',
             offline_drain: g.offline_drain || 60, failover_group_id: g.failover_group_id || 0,
           })}>编辑</Button>
           <Button size="small" onClick={() => setAdvanced({ group: g, text: groupJSON(g.config) })}>高级编辑</Button>
@@ -85,7 +89,11 @@ export default function MyEgress() {
         </Space> },
       ]}/>
     <Modal title={draft?.id ? '编辑设备组' : '添加设备组'} open={!!draft} confirmLoading={busy} onCancel={() => edit(undefined)}
-      onOk={() => draft && change(draft.id ? 'PUT' : 'POST', draft.id ? '/'+draft.id : '', draft)}>
+      onOk={() => {
+        if (!draft) return
+        const { group_version, ...body } = draft
+        return change(draft.id ? 'PUT' : 'POST', draft.id ? `/${draft.id}?v=${group_version}` : '', body)
+      }}>
       {draft && <>
         <Field label="名称"><Input value={draft.name} onChange={(e) => edit({...draft,name:e.target.value})} /></Field>
         <Field label="隧道协议" tip="tls_simple 使用 TLS 1.3 双向认证，需升级两端节点。Direct、WS 和 HTTP CONNECT 不加密载荷。"><Select style={{ width:'100%' }} value={draft.tunnel_proto} options={['tls_simple','ws','http','direct'].map((value) => ({value,label:value}))} onChange={(tunnel_proto) => edit({...draft,tunnel_proto})} /></Field>

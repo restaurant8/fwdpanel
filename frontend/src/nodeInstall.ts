@@ -134,7 +134,7 @@ export function nodeInstallCommand(
     if (!/^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$/.test(opt.service)) throw new Error('请填写有效的服务名')
     lines.push('export S=' + quote(opt.service))
   }
-  if (personal) lines.push('export TERMINAL=0')
+  if (!opt.update) lines.push('export TERMINAL=0')
   const input = (key: string, prompt: string) => {
     lines.push('IFS= read -rsp ' + quote(prompt) + ' ' + key + ' </dev/tty', 'echo',
       '[ -n "$' + key + '" ] || exit 1')

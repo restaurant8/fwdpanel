@@ -1,15 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"math/rand/v2"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
+	"gorm.io/gorm"
 )
 
 // ---------- 统计 ----------
@@ -56,74 +62,144 @@ type rankRow struct {
 	Bytes int64  `json:"bytes"`
 }
 
-// handleAdminStats 仪表盘：今日/昨日流量、用户数、用户与入口设备组的流量排行。
-func handleAdminStats(c *gin.Context) {
-	now := time.Now()
-	today, yesterday := now.Format("2006-01-02"), now.AddDate(0, 0, -1).Format("2006-01-02")
-	sum := func(date string) (n int64) {
-		db.Model(&TrafficDaily{}).Where("date = ?", date).Select("COALESCE(SUM(bytes),0)").Scan(&n)
-		return
+// 先取前十名再关联名称。用户或设备组已删除时仍显示原有流量和编号。
+func trafficRank(tx *gorm.DB, date string, groups bool) ([]rankRow, error) {
+	top := tx.Model(&TrafficDaily{}).Select("user_id AS id, bytes")
+	label, join := "users.username", "LEFT JOIN users ON users.id = ranked.id"
+	if groups {
+		top = tx.Model(&GroupTrafficDaily{}).Select("group_id AS id, bytes")
+		label, join = "device_groups.name", "LEFT JOIN device_groups ON device_groups.id = ranked.id"
 	}
-	userRank := func(date string) []rankRow {
-		var ts []TrafficDaily
-		db.Where("date = ? AND bytes > 0", date).Order("bytes desc").Limit(10).Find(&ts)
-		rows := make([]rankRow, 0, len(ts))
-		for _, t := range ts {
-			var u User
-			db.Select("username").First(&u, t.UserID)
-			rows = append(rows, rankRow{fmt.Sprintf("%s (#%d)", u.Username, t.UserID), t.Bytes})
-		}
-		return rows
+	top = top.Where("date = ? AND bytes > 0", date).Order("bytes DESC, id ASC").Limit(10)
+	var ranks []struct {
+		ID    uint
+		Name  string
+		Bytes int64
 	}
-	groupRank := func(date string) []rankRow {
-		var ts []GroupTrafficDaily
-		db.Where("date = ? AND bytes > 0", date).Order("bytes desc").Limit(10).Find(&ts)
-		rows := make([]rankRow, 0, len(ts))
-		for _, t := range ts {
-			var g DeviceGroup
-			db.Select("name").First(&g, t.GroupID)
-			rows = append(rows, rankRow{fmt.Sprintf("%s (#%d)", g.Name, t.GroupID), t.Bytes})
-		}
-		return rows
+	err := tx.Table("(?) AS ranked", top).Joins(join).
+		Select("ranked.id, ranked.bytes, COALESCE(" + label + ", '') AS name").
+		Order("ranked.bytes DESC, ranked.id ASC").Scan(&ranks).Error
+	if err != nil {
+		return nil, err
 	}
+	rows := make([]rankRow, len(ranks))
+	for i, r := range ranks {
+		rows[i] = rankRow{fmt.Sprintf("%s (#%d)", r.Name, r.ID), r.Bytes}
+	}
+	return rows, nil
+}
+
+func queryAdminStats(tx *gorm.DB, now time.Time) (gin.H, error) {
+	today, yesterday := now.Format(time.DateOnly), now.AddDate(0, 0, -1).Format(time.DateOnly)
 	var users int64
-	db.Model(&User{}).Count(&users)
-	// 充值统计：已完成的充值订单，按到账时间
-	recharge := func(from, to time.Time) (v float64) {
-		db.Model(&Order{}).Where("type = ? AND status = ? AND paid_at >= ? AND paid_at < ?", "充值", "已完成", from, to).
-			Select("COALESCE(SUM(amount),0)").Scan(&v)
-		return
+	if err := tx.Model(&User{}).Count(&users).Error; err != nil {
+		return nil, err
 	}
+	var traffic struct{ Today, Yesterday int64 }
+	if err := tx.Model(&TrafficDaily{}).Where("date IN ?", []string{today, yesterday}).
+		Select(`COALESCE(SUM(CASE WHEN date = ? THEN bytes END),0) AS today,
+			COALESCE(SUM(CASE WHEN date = ? THEN bytes END),0) AS yesterday`, today, yesterday).
+		Scan(&traffic).Error; err != nil {
+		return nil, err
+	}
+
+	// 已完成的充值按到账时间和面板本地自然日、自然月计算。
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-	c.JSON(200, gin.H{"traffic_queue": queueStats(), "users": users, "today_bytes": sum(today), "yesterday_bytes": sum(yesterday),
-		"recharge_today": recharge(day, day.AddDate(0, 0, 1)), "recharge_yesterday": recharge(day.AddDate(0, 0, -1), day),
-		"recharge_month": recharge(month, month.AddDate(0, 1, 0)), "recharge_last_month": recharge(month.AddDate(0, -1, 0), month),
-		"user_rank_today": userRank(today), "user_rank_yesterday": userRank(yesterday),
-		"node_rank_today": groupRank(today), "node_rank_yesterday": groupRank(yesterday)})
+	var paid struct{ Today, Yesterday, ThisMonth, LastMonth float64 }
+	if err := tx.Model(&Order{}).Where("type = ? AND status = ? AND paid_at >= ? AND paid_at < ?",
+		"充值", "已完成", month.AddDate(0, -1, 0), month.AddDate(0, 1, 0)).
+		Select(`COALESCE(SUM(CASE WHEN paid_at >= ? AND paid_at < ? THEN amount END),0) AS today,
+			COALESCE(SUM(CASE WHEN paid_at >= ? AND paid_at < ? THEN amount END),0) AS yesterday,
+			COALESCE(SUM(CASE WHEN paid_at >= ? THEN amount END),0) AS this_month,
+			COALESCE(SUM(CASE WHEN paid_at < ? THEN amount END),0) AS last_month`,
+			day, day.AddDate(0, 0, 1), day.AddDate(0, 0, -1), day, month, month).
+		Scan(&paid).Error; err != nil {
+		return nil, err
+	}
+	stats := gin.H{"users": users, "today_bytes": traffic.Today, "yesterday_bytes": traffic.Yesterday,
+		"recharge_today": paid.Today, "recharge_yesterday": paid.Yesterday,
+		"recharge_month": paid.ThisMonth, "recharge_last_month": paid.LastMonth}
+	for _, rank := range []struct {
+		key, date string
+		groups    bool
+	}{
+		{"user_rank_today", today, false}, {"user_rank_yesterday", yesterday, false},
+		{"node_rank_today", today, true}, {"node_rank_yesterday", yesterday, true},
+	} {
+		rows, err := trafficRank(tx, rank.date, rank.groups)
+		if err != nil {
+			return nil, err
+		}
+		stats[rank.key] = rows
+	}
+	return stats, nil
+}
+
+var adminStatsQueries singleflight.Group
+
+// 仅合并同库、同日、正在执行的管理员查询。单个浏览器断开不影响其他请求，
+// 完成后不缓存。每个响应独立读取队列状态。
+func loadAdminStats(ctx context.Context, tx *gorm.DB, now time.Time) (gin.H, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !lightMode() {
+		return queryAdminStats(tx.WithContext(ctx), now)
+	}
+	key := fmt.Sprintf("%p/%s", tx, now.Format(time.DateOnly))
+	result := adminStatsQueries.DoChan(key, func() (any, error) {
+		queryCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return queryAdminStats(tx.WithContext(queryCtx), now)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return maps.Clone(r.Val.(gin.H)), nil
+	}
+}
+
+func handleAdminStats(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	stats, err := loadAdminStats(c.Request.Context(), db, time.Now())
+	if err != nil || !panelCluster.ready() {
+		fail(c, 503, "暂时无法读取统计数据，请稍后重试")
+		return
+	}
+	stats["traffic_queue"] = queueStats()
+	c.JSON(200, stats)
 }
 
 // ---------- 用户 ----------
 
 type userReq struct {
-	AllowDevice  *bool      `json:"allow_device"`
-	Username     string     `json:"username"`
-	Password     string     `json:"password"`
-	Admin        bool       `json:"admin"`
-	Enabled      bool       `json:"enabled"`
-	TrafficLimit int64      `json:"traffic_limit"`
-	MaxRules     int        `json:"max_rules"`
-	GroupID      uint       `json:"group_id"`
-	SpeedLimit   int64      `json:"speed_limit"`
-	IPLimit      int        `json:"ip_limit"`
-	ConnLimit    int        `json:"conn_limit"`
-	Balance      float64    `json:"balance"`
-	Note         string     `json:"note"`
-	TrafficUsed  *int64     `json:"traffic_used"`
-	ExpireAt     *time.Time `json:"expire_at"`
+	ProfileVersion string     `json:"profile_version"`
+	AllowDevice    *bool      `json:"allow_device"`
+	Username       string     `json:"username"`
+	Password       string     `json:"password"`
+	Admin          bool       `json:"admin"`
+	Enabled        bool       `json:"enabled"`
+	TrafficLimit   int64      `json:"traffic_limit"`
+	MaxRules       int        `json:"max_rules"`
+	GroupID        uint       `json:"group_id"`
+	SpeedLimit     int64      `json:"speed_limit"`
+	IPLimit        int        `json:"ip_limit"`
+	ConnLimit      int        `json:"conn_limit"`
+	Balance        float64    `json:"balance"`
+	Note           string     `json:"note"`
+	TrafficUsed    *int64     `json:"traffic_used"`
+	ExpireAt       *time.Time `json:"expire_at"`
 }
 
 func (r *userReq) validate() string {
+	if len(r.Note) > 4096 {
+		return "备注过长"
+	}
 	if r.TrafficLimit < 0 || r.MaxRules < 0 || r.SpeedLimit < 0 || r.IPLimit < 0 || r.ConnLimit < 0 {
 		return "限制不能为负数"
 	}
@@ -132,8 +208,14 @@ func (r *userReq) validate() string {
 
 func handleAdminListUsers(c *gin.Context) {
 	var users []User
-	db.Order("id").Find(&users)
-	c.JSON(200, users)
+	if dbFail(c, db.Order("id").Find(&users).Error) {
+		return
+	}
+	rows := make([]userProfile, 0, len(users))
+	for i := range users {
+		rows = append(rows, userProfile{users[i], profileVersion(&users[i])})
+	}
+	c.JSON(200, rows)
 }
 
 // handleAdminCreateUser 新建用户。界面上只填用户名：密码随机生成并在响应里返回一次，
@@ -160,12 +242,27 @@ func handleAdminCreateUser(c *gin.Context) {
 	u := User{Username: req.Username, PasswordHash: hashPassword(req.Password), Admin: req.Admin,
 		Enabled: req.Enabled, TrafficLimit: req.TrafficLimit, MaxRules: req.MaxRules, ExpireAt: req.ExpireAt,
 		GroupID: req.GroupID, SpeedLimit: req.SpeedLimit, IPLimit: req.IPLimit, ConnLimit: req.ConnLimit,
-		Balance: req.Balance, Note: req.Note}
+		Note: req.Note}
 	if req.AllowDevice != nil {
 		u.AllowDevice = *req.AllowDevice
 	}
-	if db.Create(&u).Error != nil {
-		fail(c, 409, "用户名已存在")
+	if !validCents(req.Balance) {
+		fail(c, 400, "初始余额必须为非负金额，最多两位小数")
+		return
+	}
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		if e := tx.Create(&u).Error; e != nil {
+			return writeError{409, "创建失败，请检查用户名是否已存在"}
+		}
+		if req.Balance == 0 {
+			return nil
+		}
+		if e := walletChange(tx, &u, req.Balance); e != nil {
+			return e
+		}
+		return addOrder(tx, u.ID, "手动记账", "初始余额", req.Balance)
+	})
+	if writeFailed(c, err, "用户不存在") {
 		return
 	}
 	resp := gin.H{"user": u}
@@ -173,93 +270,6 @@ func handleAdminCreateUser(c *gin.Context) {
 		resp["password"] = req.Password
 	}
 	c.JSON(200, resp)
-}
-
-// handleAdminResetPassword 给用户换一个随机密码并返回一次，同时踢掉该用户的所有登录。
-func handleAdminResetPassword(c *gin.Context) {
-	var u User
-	if db.First(&u, c.Param("id")).Error != nil {
-		fail(c, 404, "用户不存在")
-		return
-	}
-	pw := randHex(8)
-	db.Model(&u).Update("password_hash", hashPassword(pw))
-	db.Delete(&Session{}, "user_id = ?", u.ID)
-	c.JSON(200, gin.H{"password": pw})
-}
-
-func handleAdminUpdateUser(c *gin.Context) {
-	var u User
-	if db.First(&u, c.Param("id")).Error != nil {
-		fail(c, 404, "用户不存在")
-		return
-	}
-	var req userReq
-	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
-		return
-	}
-	if msg := req.validate(); msg != "" {
-		fail(c, 400, msg)
-		return
-	}
-	if u.ID == me(c).ID && (!req.Admin || !req.Enabled) {
-		fail(c, 400, "不能取消自己的管理员权限或禁用自己")
-		return
-	}
-	if req.Password != "" {
-		if len(req.Password) < 6 || len(req.Password) > 72 {
-			fail(c, 400, "密码长度需为 6-72 位")
-			return
-		}
-		u.PasswordHash = hashPassword(req.Password)
-		db.Delete(&Session{}, "user_id = ?", u.ID)
-	}
-	if !req.Enabled {
-		db.Delete(&Session{}, "user_id = ?", u.ID)
-	}
-	u.Admin, u.Enabled = req.Admin, req.Enabled
-	if req.AllowDevice != nil {
-		u.AllowDevice = *req.AllowDevice
-	}
-	u.TrafficLimit, u.MaxRules, u.ExpireAt = req.TrafficLimit, req.MaxRules, req.ExpireAt
-	u.GroupID, u.SpeedLimit, u.IPLimit = req.GroupID, req.SpeedLimit, req.IPLimit
-	u.ConnLimit, u.Balance, u.Note = req.ConnLimit, req.Balance, req.Note
-	if req.TrafficUsed != nil && *req.TrafficUsed >= 0 {
-		u.TrafficUsed = *req.TrafficUsed
-	}
-	if dbFail(c, db.Save(&u).Error) {
-		return
-	}
-	nudgeAll()
-	c.JSON(200, u)
-}
-
-func handleAdminDeleteUser(c *gin.Context) {
-	var u User
-	if db.First(&u, c.Param("id")).Error != nil {
-		fail(c, 404, "用户不存在")
-		return
-	}
-	if u.ID == me(c).ID {
-		fail(c, 400, "不能删除自己")
-		return
-	}
-	db.Delete(&Rule{}, "user_id = ?", u.ID)
-	db.Delete(&Session{}, "user_id = ?", u.ID)
-	db.Delete(&TrafficDaily{}, "user_id = ?", u.ID)
-	db.Delete(&u)
-	nudgeAll()
-	c.JSON(200, gin.H{"ok": true})
-}
-
-func handleAdminResetTraffic(c *gin.Context) {
-	if db.Model(&User{}).Where("id = ?", c.Param("id")).Update("traffic_used", 0).RowsAffected == 0 {
-		fail(c, 404, "用户不存在")
-		return
-	}
-	nudgeAll()
-	c.JSON(200, gin.H{"ok": true})
 }
 
 // ---------- 用户组 ----------
@@ -309,21 +319,32 @@ func handleAdminSaveUserGroup(c *gin.Context) {
 		fail(c, 400, "名称最多 64 个字符")
 		return
 	}
-	var g UserGroup
-	if id := c.Param("id"); id != "" {
-		if db.First(&g, id).Error != nil {
-			fail(c, 404, "用户组不存在")
-			return
-		}
-	} else if req.ID != 0 {
-		if db.First(&UserGroup{}, req.ID).Error == nil {
-			fail(c, 409, "这个用户组 ID 已存在")
-			return
-		}
-		g.ID = req.ID
+	if req.ID > 4294967295 {
+		fail(c, 400, "请填写有效的用户组 ID")
+		return
 	}
-	g.Name = req.Name
-	if dbFail(c, db.Save(&g).Error) {
+	var g UserGroup
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		if id := c.Param("id"); id != "" {
+			if err := lockRow(tx).First(&g, "id=?", id).Error; err != nil {
+				return err
+			}
+			g.Name = req.Name
+			return tx.Model(&g).Update("name", req.Name).Error
+		}
+		if req.ID != 0 {
+			var n int64
+			if err := tx.Model(&UserGroup{}).Where("id=?", req.ID).Count(&n).Error; err != nil {
+				return err
+			}
+			if n != 0 {
+				return writeError{409, "这个用户组 ID 已存在"}
+			}
+		}
+		g.ID, g.Name = req.ID, req.Name
+		return tx.Create(&g).Error
+	})
+	if writeFailed(c, err, "用户组不存在") {
 		return
 	}
 	c.JSON(200, g)
@@ -331,13 +352,30 @@ func handleAdminSaveUserGroup(c *gin.Context) {
 
 func handleAdminDeleteUserGroup(c *gin.Context) {
 	var g UserGroup
-	if db.First(&g, c.Param("id")).Error != nil {
-		fail(c, 404, "用户组不存在")
+	var ids []uint
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		if err := lockRow(tx).First(&g, "id=?", c.Param("id")).Error; err != nil {
+			return err
+		}
+		if err := lockRow(tx).Model(&User{}).Where("group_id=?", g.ID).Order("id").Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			if err := tx.Where("user_id IN (?)", tx.Model(&User{}).Select("id").Where("group_id=?", g.ID)).Delete(&Session{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&User{}).Where("group_id=?", g.ID).Updates(map[string]any{"group_id": 0, "api_key": "", "tg_bind_code": ""}).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Delete(&g).Error
+	})
+	if writeFailed(c, err, "用户组不存在") {
 		return
 	}
-	// 组内用户变为未分组
-	db.Model(&User{}).Where("group_id = ?", g.ID).Update("group_id", 0)
-	db.Delete(&g)
+	for _, id := range ids {
+		revokeTerminals(id, "")
+	}
 	nudgeAll()
 	c.JSON(200, gin.H{"ok": true})
 }
@@ -386,16 +424,21 @@ func (r *groupReq) apply(g *DeviceGroup) {
 		g.DirectPolicy, g.UDPSmartBind = r.DirectPolicy, r.UDPSmartBind
 	case GroupOut:
 		g.InLimit, g.TunnelProto, g.OfflineDrain, g.FailoverGroupID = r.InLimit, r.TunnelProto, r.OfflineDrain, r.FailoverGroupID
-		if g.TunnelPort == 0 {
-			// 界面上不填隧道端口，新建时自动分配一个；需要固定端口可在「高级编辑」里改
-			g.TunnelPort = freeTunnelPort()
-		}
 	case GroupChain:
 		g.InLimit, g.Hops, g.HopIDs = r.InLimit, joinIDs(r.Hops), r.Hops
 	}
 }
 
-func (r *groupReq) validate(selfID uint) string {
+func (r *groupReq) validate(tx *gorm.DB, self *DeviceGroup) string {
+	selfID := self.ID
+	if len(r.Note) > 4096 || len(r.AllowGroups) > 4096 {
+		return "备注或用户组列表过长"
+	}
+	for _, id := range r.AllowGroups {
+		if id == 0 || id > 4294967295 {
+			return "请填写有效的用户组 ID"
+		}
+	}
 	r.Name = strings.TrimSpace(r.Name)
 	if r.Name == "" || len(r.Name) > 64 {
 		return "名称需为 1-64 个字符"
@@ -449,8 +492,17 @@ func (r *groupReq) validate(selfID uint) string {
 			if r.FailoverGroupID == selfID {
 				return "故障转移组不能是自己"
 			}
-			if db.First(&DeviceGroup{}, "id = ? AND type = ?", r.FailoverGroupID, GroupOut).Error != nil {
-				return "故障转移组必须是一个存在的出口组"
+			seen := map[uint]bool{selfID: true}
+			for id := r.FailoverGroupID; id != 0; {
+				if seen[id] {
+					return "故障转移组不能形成循环"
+				}
+				seen[id] = true
+				var next DeviceGroup
+				if lockRow(tx).First(&next, "id=? AND type=?", id, GroupOut).Error != nil || next.OwnerID != self.OwnerID {
+					return "故障转移组必须为相同所有者的出口"
+				}
+				id = next.FailoverGroupID
 			}
 		}
 	case GroupChain:
@@ -466,8 +518,8 @@ func (r *groupReq) validate(selfID uint) string {
 				return "同一个出口不能在链路里出现两次"
 			}
 			seen[id] = true
-			if db.First(&DeviceGroup{}, "id = ? AND type = ?", id, GroupOut).Error != nil {
-				return fmt.Sprintf("第 %d 跳必须选择一个出口组", i+1)
+			if lockRow(tx).First(&DeviceGroup{}, "id = ? AND type = ? AND COALESCE(owner_id,0)=0", id, GroupOut).Error != nil {
+				return fmt.Sprintf("第 %d 跳必须选择一个站点出口组", i+1)
 			}
 		}
 	default:
@@ -592,15 +644,20 @@ func (c *groupConfig) validate() string {
 // handleAdminGroupConfig 保存「高级编辑」的 JSON。
 func handleAdminGroupConfig(c *gin.Context) {
 	var g DeviceGroup
-	if db.First(&g, c.Param("id")).Error != nil {
+	if db.First(&g, "id = ?", c.Param("id")).Error != nil {
 		fail(c, 404, "设备组不存在")
 		return
 	}
+	before := groupVersion(g)
+	if v := c.Query("v"); v != "" && v != before {
+		fail(c, 409, "设备组已变更，请刷新后重试")
+		return
+	}
 	var cfg groupConfig
-	dec := json.NewDecoder(c.Request.Body)
-	dec.DisallowUnknownFields() // 写错的键名直接报错，免得以为生效了
-	if err := dec.Decode(&cfg); err != nil {
-		fail(c, 400, "JSON 有误: "+err.Error())
+	dec := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
+		fail(c, 400, "设置格式错误、字段未知或超过 128 KiB")
 		return
 	}
 	if msg := cfg.validate(); msg != "" {
@@ -630,7 +687,20 @@ func handleAdminGroupConfig(c *gin.Context) {
 	}
 	raw, _ := json.Marshal(cfg)
 	g.Config = string(raw)
-	if dbFail(c, db.Save(&g).Error) {
+	err := sessionTransaction(c, func(tx *gorm.DB) error {
+		var locked DeviceGroup
+		if e := lockRow(tx).First(&locked, g.ID).Error; e != nil {
+			return e
+		}
+		if before != groupVersion(locked) {
+			return writeError{409, "设备组已变更，请刷新后重试"}
+		}
+		if e := tx.Model(&locked).Select("Config", "BlockUDP", "TunnelPort", "TunnelProto").Updates(&g).Error; e != nil {
+			return e
+		}
+		return tx.First(&g, g.ID).Error
+	})
+	if writeFailed(c, err, "设备组不存在") {
 		return
 	}
 	nudgeAll()
@@ -681,6 +751,10 @@ func handleListGroupsPublic(c *gin.Context) {
 	orderGroups("device_order", groups, func(g DeviceGroup) uint { return g.ID })
 	on := onlineCounts()
 	out := make([]groupPublic, 0, len(groups))
+	byID := map[uint]*DeviceGroup{}
+	for i := range groups {
+		byID[groups[i].ID] = &groups[i]
+	}
 	u := me(c)
 	for _, g := range groups {
 		if g.Type == GroupMonitor || !groupAllowsUser(&g, u) {
@@ -696,10 +770,21 @@ func handleListGroupsPublic(c *gin.Context) {
 		}
 		online := on[g.ID]
 		if g.Type == GroupChain {
-			// 链式出口没有自己的节点，在线数取第一跳的
-			if hops := parseIDs(g.Hops); len(hops) > 0 {
-				online = on[hops[0]]
+			path := outPath(&g, func(id uint) *DeviceGroup { return byID[id] })
+			if len(path) == 0 {
+				continue
 			}
+			permitted := true
+			for _, hop := range path {
+				if !groupAllowsUser(hop, u) {
+					permitted = false
+					break
+				}
+			}
+			if !permitted {
+				continue
+			}
+			online = on[path[0].ID]
 		}
 		policy := g.cfg()
 		out = append(out, groupPublic{BlockedProtocol: policy.BlockedProtocol, BlockedHost: policy.BlockedHost, AllowedHost: policy.AllowedHost, BlockedPath: policy.BlockedPath, TLSInboundPolicy: policy.TLSInboundPolicy, ID: g.ID, Name: g.Name, Type: g.Type, Ratio: g.Ratio, Online: online,
@@ -716,85 +801,24 @@ func handleAdminListGroups(c *gin.Context) {
 	on := onlineCounts()
 	type row struct {
 		DeviceGroup
-		Online int `json:"online"`
+		Online  int    `json:"online"`
+		Version string `json:"group_version"`
 	}
 	out := make([]row, 0, len(groups))
 	for _, g := range groups {
-		out = append(out, row{g, on[g.ID]})
+		out = append(out, row{g, on[g.ID], groupVersion(g)})
 	}
 	c.JSON(200, out)
-}
-
-func handleAdminCreateGroup(c *gin.Context) {
-	var req groupReq
-	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
-		return
-	}
-	if msg := req.validate(0); msg != "" {
-		fail(c, 400, msg)
-		return
-	}
-	g := DeviceGroup{Type: req.Type, Token: randHex(20), TunnelKey: randHex(24)}
-	req.apply(&g)
-	if dbFail(c, db.Create(&g).Error) {
-		return
-	}
-	c.JSON(200, g)
-}
-
-func handleAdminUpdateGroup(c *gin.Context) {
-	var g DeviceGroup
-	if db.First(&g, c.Param("id")).Error != nil {
-		fail(c, 404, "设备组不存在")
-		return
-	}
-	var req groupReq
-	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
-		return
-	}
-	req.Type = g.Type // 类型创建后不可修改
-	if msg := req.validate(g.ID); msg != "" {
-		fail(c, 400, msg)
-		return
-	}
-	req.apply(&g)
-	if dbFail(c, db.Save(&g).Error) {
-		return
-	}
-	nudgeAll()
-	c.JSON(200, g)
-}
-
-func handleAdminDeleteGroup(c *gin.Context) {
-	var g DeviceGroup
-	if db.First(&g, c.Param("id")).Error != nil {
-		fail(c, 404, "设备组不存在")
-		return
-	}
-	var n int64
-	db.Model(&Rule{}).Where("in_group_id = ? OR out_group_id = ?", g.ID, g.ID).Count(&n)
-	if n > 0 {
-		fail(c, 400, "仍有转发规则在使用该设备组，请先删除这些规则")
-		return
-	}
-	db.Delete(&Node{}, "group_id = ?", g.ID)
-	db.Model(&DeviceGroup{}).Where("failover_group_id = ?", g.ID).Update("failover_group_id", 0)
-	db.Delete(&g)
-	kickGroup(g.ID)
-	nudgeAll()
-	c.JSON(200, gin.H{"ok": true})
 }
 
 // handleAdminResetGroupToken 重置对接密钥，已对接的节点需要用新密钥重新对接。
 func handleAdminResetGroupToken(c *gin.Context) {
 	var g DeviceGroup
-	if db.First(&g, c.Param("id")).Error != nil {
+	if db.First(&g, "id = ?", c.Param("id")).Error != nil {
 		fail(c, 404, "设备组不存在")
 		return
 	}
-	if dbFail(c, resetGroupCredentials(&g)) {
+	if writeFailed(c, resetSessionCredentials(c, &g), "设备组不存在或凭据已变更") {
 		return
 	}
 	kickGroup(g.ID)
@@ -826,19 +850,18 @@ func handleAdminListNodes(c *gin.Context) {
 }
 
 func handleAdminDeleteNode(c *gin.Context) {
-	result := withoutPendingUninstall(db.Where("id = ?", c.Param("id"))).Delete(&Node{})
-	if dbFail(c, result.Error) {
+	var n Node
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		if err := withoutPendingUninstall(lockRow(tx).Where("id=?", c.Param("id"))).First(&n).Error; err != nil {
+			return err
+		}
+		return removeRegistration(tx, &n)
+	})
+	if writeFailed(c, err, "节点不存在或正在卸载") {
 		return
 	}
-	if result.RowsAffected == 0 {
-		var job NodeUninstall
-		if db.First(&job, "node_id = ? AND state = ? AND expires_at > ?", c.Param("id"), "pending", time.Now()).Error == nil {
-			fail(c, 409, "节点正在卸载，请等待回报")
-			return
-		}
-	} else {
-		nudgeAll()
-	}
+	disconnectNode(n.ID)
+	nudgeAll()
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -852,69 +875,61 @@ func handleAdminDeleteOfflineNodes(c *gin.Context) {
 		fail(c, 400, "请选择一个节点或所有离线节点")
 		return
 	}
-	q := withoutPendingUninstall(db.Where("last_seen <= ?", time.Now().Add(-nodeOnlineWindow)))
-	if !req.All {
-		q = q.Where("id = ?", req.ID)
-	}
-	result := q.Delete(&Node{})
-	if dbFail(c, result.Error) {
+	var deleted int64
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		var err error
+		deleted, err = pruneNodeRows(tx, time.Now().Add(-nodeOnlineWindow), 0, req.ID)
+		return err
+	})
+	if writeFailed(c, err, "节点不存在") {
 		return
 	}
-	if !req.All && result.RowsAffected == 0 {
+	if !req.All && deleted == 0 {
 		fail(c, 409, "节点已恢复在线、已被删除或正在卸载")
 		return
 	}
-	if result.RowsAffected > 0 {
+	if deleted > 0 {
 		nudgeAll()
 	}
-	c.JSON(200, gin.H{"deleted": result.RowsAffected})
+	c.JSON(200, gin.H{"deleted": deleted})
 }
 
 // handleAdminNodeWeight 设置出口节点的负载均衡权重。0 表示恢复默认（节点启动参数 -weight，没有则为 1）。
 func handleAdminNodeWeight(c *gin.Context) {
 	var req struct {
-		Weight int `json:"weight"`
+		Weight *int `json:"weight"`
 	}
-	if c.ShouldBindJSON(&req) != nil || req.Weight < 0 || req.Weight > 10000 {
+	if c.ShouldBindJSON(&req) != nil || req.Weight == nil || *req.Weight < 0 || *req.Weight > 10000 {
 		fail(c, 400, "权重应为 0 到 10000 的整数")
 		return
 	}
-	var n Node
-	if db.First(&n, "id = ?", c.Param("id")).Error != nil {
-		fail(c, 404, "节点不存在")
-		return
-	}
-	if dbFail(c, db.Model(&n).Update("panel_weight", req.Weight).Error) {
+	n, ok := updateProbeNode(c, "panel_weight", *req.Weight)
+	if !ok {
 		return
 	}
 	nudgeAll()
-	n.PanelWeight = req.Weight
+	n.PanelWeight = *req.Weight
 	c.JSON(200, gin.H{"ok": true, "weight": n.weight()})
 }
 
 // handleAdminNodeNote 设置节点的备注。
 func handleAdminNodeNote(c *gin.Context) {
 	var req struct {
-		Note string `json:"note"`
+		Note *string `json:"note"`
 	}
-	if c.ShouldBindJSON(&req) != nil {
+	if c.ShouldBindJSON(&req) != nil || req.Note == nil {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	req.Note = strings.TrimSpace(req.Note)
-	if len([]rune(req.Note)) > 80 {
+	note := strings.TrimSpace(*req.Note)
+	if len([]rune(note)) > 80 {
 		fail(c, 400, "备注最多 80 个字")
 		return
 	}
-	var n Node
-	if db.First(&n, "id = ?", c.Param("id")).Error != nil {
-		fail(c, 404, "节点不存在")
+	if _, ok := updateProbeNode(c, "note", note); !ok {
 		return
 	}
-	if dbFail(c, db.Model(&n).Update("note", req.Note).Error) {
-		return
-	}
-	c.JSON(200, gin.H{"ok": true, "note": req.Note})
+	c.JSON(200, gin.H{"ok": true, "note": note})
 }
 
 // handleAdminResetGroupTraffic 清空选中设备组的已用流量统计。
@@ -922,75 +937,37 @@ func handleAdminResetGroupTraffic(c *gin.Context) {
 	var req struct {
 		IDs []uint `json:"ids"`
 	}
-	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 {
+	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > 4096 {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	db.Model(&DeviceGroup{}).Where("id IN ?", req.IDs).Update("traffic_used", 0)
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		return tx.Model(&DeviceGroup{}).Where("id IN ?", req.IDs).Update("traffic_used", 0).Error
+	})
+	if writeFailed(c, err, "设备组不存在") {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
-}
-
-// handleAdminClean 清理无效数据。
-//
-//	users: 删除「已过期、且没有任何转发规则」的普通用户
-//	rules: 删除入口或出口设备组已经不存在的转发规则
-func handleAdminClean(c *gin.Context) {
-	var req struct {
-		Kind string `json:"kind"`
-	}
-	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
-		return
-	}
-	deleted := 0
-	switch req.Kind {
-	case "users":
-		var users []User
-		db.Where("admin = ? AND expire_at IS NOT NULL AND expire_at < ?", false, time.Now()).Find(&users)
-		for _, u := range users {
-			var n int64
-			db.Model(&Rule{}).Where("user_id = ?", u.ID).Count(&n)
-			if n > 0 {
-				continue
-			}
-			db.Delete(&Session{}, "user_id = ?", u.ID)
-			db.Delete(&TrafficDaily{}, "user_id = ?", u.ID)
-			db.Delete(&u)
-			deleted++
-		}
-	case "rules":
-		var rules []Rule
-		db.Find(&rules)
-		for _, r := range rules {
-			if loadGroup(r.InGroupID) != nil && (r.OutGroupID == 0 || loadGroup(r.OutGroupID) != nil) {
-				continue
-			}
-			db.Delete(&r)
-			clearRuleStatus(r.ID)
-			deleted++
-		}
-		nudgeAll()
-	default:
-		fail(c, 400, "不支持的清理类型")
-		return
-	}
-	c.JSON(200, gin.H{"deleted": deleted})
 }
 
 // freeTunnelPort 给新的出口组挑一个隧道端口：随机，避开其他设备组已经用了的，
 // 也避开系统给出站连接临时分配的端口范围（Linux 默认 32768 起）。
-func freeTunnelPort() int {
+func freeTunnelPort(tx *gorm.DB) (int, error) {
 	var used []int
-	db.Model(&DeviceGroup{}).Where("tunnel_port > 0").Pluck("tunnel_port", &used)
+	if err := tx.Model(&DeviceGroup{}).Where("tunnel_port > 0").Pluck("tunnel_port", &used).Error; err != nil {
+		return 0, err
+	}
 	taken := map[int]bool{}
 	for _, p := range used {
 		taken[p] = true
 	}
-	for {
-		if p := 10000 + rand.IntN(22000); !taken[p] {
-			return p
+	start := rand.IntN(22000)
+	for i := 0; i < 22000; i++ {
+		if p := 10000 + (start+i)%22000; !taken[p] {
+			return p, nil
 		}
 	}
+	return 0, writeError{409, "没有可分配的隧道端口"}
 }
 
 // handleAdminSetGroupCat 把选中的设备组放进某个分组（0 表示未分组）。分组列表保存在设置项 dg_cats 里。
@@ -999,10 +976,15 @@ func handleAdminSetGroupCat(c *gin.Context) {
 		IDs []uint `json:"ids"`
 		Cat uint   `json:"cat"`
 	}
-	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 {
+	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > 4096 {
 		fail(c, 400, "请求格式错误")
 		return
 	}
-	db.Model(&DeviceGroup{}).Where("id IN ?", req.IDs).Update("cat_id", req.Cat)
+	err := adminWrite(c, func(tx *gorm.DB) error {
+		return tx.Model(&DeviceGroup{}).Where("id IN ?", req.IDs).Update("cat_id", req.Cat).Error
+	})
+	if writeFailed(c, err, "设备组不存在") {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }

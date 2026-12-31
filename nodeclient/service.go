@@ -21,21 +21,23 @@ const serviceWindow = 30 * time.Second
 var serviceID = regexp.MustCompile("^[a-f0-9]{32}$")
 
 type serviceReport struct {
-	HotUpgrade     bool   `json:"hot_upgrade,omitempty"`
-	Draining       int64  `json:"draining,omitempty"`
-	Arch           string `json:"arch"`
-	UpgradeEnabled bool   `json:"upgrade_enabled"`
-	UpgradeID      string `json:"upgrade_id,omitempty"`
-	UpgradeState   string `json:"upgrade_state,omitempty"`
-	UpgradeReason  string `json:"upgrade_reason,omitempty"`
-	Boot           string `json:"boot"`
-	UptimeSec      int64  `json:"uptime_sec"`
-	Faults         int    `json:"faults"`
-	Active         int64  `json:"active"`
-	Generation     int64  `json:"generation"`
-	RestartEnabled bool   `json:"restart_enabled"`
-	Receipt        string `json:"receipt,omitempty"`
-	SyncAgeSec     int64  `json:"sync_age_sec"`
+	HotBlock         string `json:"hot_block,omitempty"`
+	UninstallEnabled bool   `json:"uninstall_enabled"`
+	HotUpgrade       bool   `json:"hot_upgrade,omitempty"`
+	Draining         int64  `json:"draining,omitempty"`
+	Arch             string `json:"arch"`
+	UpgradeEnabled   bool   `json:"upgrade_enabled"`
+	UpgradeID        string `json:"upgrade_id,omitempty"`
+	UpgradeState     string `json:"upgrade_state,omitempty"`
+	UpgradeReason    string `json:"upgrade_reason,omitempty"`
+	Boot             string `json:"boot"`
+	UptimeSec        int64  `json:"uptime_sec"`
+	Faults           int    `json:"faults"`
+	Active           int64  `json:"active"`
+	Generation       int64  `json:"generation"`
+	RestartEnabled   bool   `json:"restart_enabled"`
+	Receipt          string `json:"receipt,omitempty"`
+	SyncAgeSec       int64  `json:"sync_age_sec"`
 }
 
 type serviceJob struct {
@@ -112,15 +114,20 @@ func (s *serviceState) synced() {
 
 func (c *control) reportService() *serviceReport {
 	s := c.service
-	hot := c.hotEligible()
+	block := c.hotBlock()
+	trusted := trustedIdentitySource(c.panelURL())
+	if !trusted {
+		block = "无法验证面板身份，不能远程升级"
+	}
 	draining := s.draining()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &serviceReport{
-		HotUpgrade: hot, Draining: draining,
-		Arch: buildArch, UpgradeEnabled: s.upgradeEnabled && !blockSystemCommands(),
+		HotUpgrade: block == "", HotBlock: block, Draining: draining,
+		UninstallEnabled: c.enableUninstall && !blockSystemCommands() && trusted,
+		Arch:             buildArch, UpgradeEnabled: s.upgradeEnabled && !blockSystemCommands() && trusted,
 		UpgradeID: s.upgrade.ID, UpgradeState: s.upgrade.State, UpgradeReason: s.upgrade.Reason,
-		Boot: s.boot, Receipt: s.receipt, RestartEnabled: s.restartEnabled && !env.disableExec,
+		Boot: s.boot, Receipt: s.receipt, RestartEnabled: s.restartEnabled && !env.disableExec && trusted,
 		UptimeSec: int64(time.Since(s.started) / time.Second), SyncAgeSec: int64(time.Since(s.applied) / time.Second),
 		Faults: c.in.failureCount() + s.out.failureCount(), Active: tcpConns.Load() + udpConns.Load() + draining, Generation: s.generation,
 	}
@@ -187,13 +194,13 @@ func (c *control) queueService(m ctlMsg) {
 	switch {
 	case j.auto && j.force, !j.restart && (m.D != "refresh" || j.force):
 		result = "invalid"
-	case j.restart && (!s.restartEnabled || env.disableExec):
+	case j.restart && (!s.restartEnabled || env.disableExec || !trustedIdentitySource(c.panelURL())):
 		result = "disabled"
 	case j.restart && !j.force && (tcpConns.Load() != 0 || udpConns.Load() != 0):
 		result = "active"
 	case !c.maintenance.TryLock():
 		result = "busy"
-	case c.uninstallInProgress():
+	case j.restart && s.previous.Load() != nil, c.uninstallInProgress():
 		c.maintenance.Unlock()
 		result = "busy"
 	}
@@ -251,6 +258,9 @@ func (c *control) restartService(j *serviceJob, replace func(string, []string, [
 	defer c.wmu.Unlock()
 	if c.ws == nil || c.ws != j.ws || !time.Now().Before(j.deadline) {
 		return "stale"
+	}
+	if !trustedIdentitySource(c.url) {
+		return "disabled"
 	}
 	s.repairMu.Lock()
 	defer s.repairMu.Unlock()

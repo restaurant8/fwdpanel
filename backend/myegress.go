@@ -30,7 +30,8 @@ type personalConfig struct {
 
 type personalGroup struct {
 	DeviceGroup
-	Online int `json:"online"`
+	Online  int    `json:"online"`
+	Version string `json:"group_version"`
 }
 
 func personalRow(g DeviceGroup, online int) personalGroup {
@@ -38,7 +39,8 @@ func personalRow(g DeviceGroup, online int) personalGroup {
 	_ = json.Unmarshal([]byte(g.Config), &cfg)
 	raw, _ := json.Marshal(cfg)
 	g.Config = string(raw)
-	return personalGroup{g, online}
+	g.CatID, g.AllowGroups, g.AllowGroupIDs, g.InLimit = 0, "", []uint{}, ""
+	return personalGroup{g, online, groupVersion(g)}
 }
 
 func parsePersonalConfig(raw json.RawMessage) (*personalConfig, error) {
@@ -178,7 +180,7 @@ func (r personalEdit) apply(g *DeviceGroup) string {
 // 同一用户的新增、编辑和删除使用相同的锁顺序，防止并发保存形成环或悬空引用。
 func lockedPersonalGroups(tx *gorm.DB, uid uint) (map[uint]*DeviceGroup, error) {
 	lock := clause.Locking{Strength: "UPDATE"}
-	if err := tx.Clauses(lock).Select("id").First(&User{}, uid).Error; err != nil {
+	if err := tx.Clauses(lock).Select("id").First(&User{}, "id=? AND enabled=?", uid, true).Error; err != nil {
 		return nil, err
 	}
 	var rows []DeviceGroup
@@ -220,7 +222,7 @@ func personalWriteFailed(c *gin.Context, err error) bool {
 		fail(c, http.StatusBadRequest, input.Error())
 		return true
 	}
-	return dbFail(c, err)
+	return writeFailed(c, err, "出口不存在")
 }
 
 func handleCreateMyEgress(c *gin.Context) { savePersonalGroup(c, 0) }
@@ -253,24 +255,42 @@ func savePersonalGroup(c *gin.Context, id uint) {
 	}
 	var g *DeviceGroup
 	if id == 0 {
-		g = &DeviceGroup{Type: GroupOut, OwnerID: u.ID, TunnelProto: "tls_simple", OfflineDrain: 60, HideInStatus: 1, Token: randHex(20), TunnelKey: randHex(24), TunnelPort: freeTunnelPort()}
+		g = &DeviceGroup{Type: GroupOut, OwnerID: u.ID, TunnelProto: "tls_simple", OfflineDrain: 60, HideInStatus: 1, Token: randHex(20), TunnelKey: randHex(24)}
 	}
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err = sessionTransaction(c, func(tx *gorm.DB) error {
 		groups, err := lockedPersonalGroups(tx, u.ID)
 		if err != nil {
 			return err
 		}
 		if id == 0 {
+			if !u.Admin && !u.AllowDevice {
+				var settings siteSettings
+				if e := readKV(tx, "site", &settings); e != nil && !errors.Is(e, gorm.ErrRecordNotFound) {
+					return e
+				}
+				if !settings.AllowUserEgress {
+					return personalInputError("本站没有开放新增个人出口")
+				}
+			}
 			if len(groups) >= maxUserEgress {
 				return personalInputError("每个用户最多 5 个自带出口")
 			}
 			g.OwnerPosition = len(groups) + 1
+			port, e := freeTunnelPort(tx)
+			if e != nil {
+				return e
+			}
+			g.TunnelPort = port
 		} else {
 			g = groups[id]
 			if g == nil {
 				return gorm.ErrRecordNotFound
 			}
 		}
+		if v := c.Query("v"); id != 0 && v != "" && v != personalRow(*g, 0).Version {
+			return writeError{409, "出口配置已变更，请刷新后重试"}
+		}
+		old := *g
 		if msg := req.apply(g); msg != "" {
 			return personalInputError(msg)
 		}
@@ -282,6 +302,9 @@ func savePersonalGroup(c *gin.Context, id uint) {
 		}
 		if id == 0 {
 			return tx.Create(g).Error
+		}
+		if err := archiveGroupChanges(tx, &old, g); err != nil {
+			return err
 		}
 		return tx.Model(g).Where("owner_id=? AND type=?", u.ID, GroupOut).
 			Select("Name", "Note", "TunnelProto", "OfflineDrain", "FailoverGroupID", "Config").Updates(g).Error
@@ -298,7 +321,7 @@ func handleDeleteMyEgress(c *gin.Context) {
 	if g == nil {
 		return
 	}
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := sessionTransaction(c, func(tx *gorm.DB) error {
 		groups, err := lockedPersonalGroups(tx, g.OwnerID)
 		if err != nil {
 			return err
@@ -306,17 +329,17 @@ func handleDeleteMyEgress(c *gin.Context) {
 		if groups[g.ID] == nil {
 			return gorm.ErrRecordNotFound
 		}
-		var n int64
-		if err := tx.Model(&Rule{}).Where("out_group_id = ?", g.ID).Count(&n).Error; err != nil {
+		deps, err := groupReferences(tx, g, true)
+		if err != nil {
 			return err
 		}
-		if n > 0 {
-			return personalInputError("还有规则在使用这个出口，请先修改或删除这些规则")
+		if deps != "" {
+			return personalInputError(deps)
 		}
 		if err := tx.Model(&DeviceGroup{}).Where("owner_id=? AND type=? AND failover_group_id=?", g.OwnerID, GroupOut, g.ID).Update("failover_group_id", 0).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("group_id=?", g.ID).Delete(&Node{}).Error; err != nil {
+		if err := removeGroupNodes(tx, []uint{g.ID}); err != nil {
 			return err
 		}
 		return tx.Where("owner_id=? AND type=?", g.OwnerID, GroupOut).Delete(g).Error
@@ -334,7 +357,7 @@ func handlePersonalToken(c *gin.Context) {
 	if g == nil {
 		return
 	}
-	if dbFail(c, resetGroupCredentials(g)) {
+	if writeFailed(c, resetSessionCredentials(c, g), "出口不存在或凭据已变更") {
 		return
 	}
 	kickGroup(g.ID)
@@ -353,7 +376,7 @@ func handlePersonalBatch(c *gin.Context) {
 	}
 	uid := me(c).ID
 	invalid := errors.New("所选设备组已变更或不可用")
-	err := db.Transaction(func(tx *gorm.DB) error {
+	err := sessionTransaction(c, func(tx *gorm.DB) error {
 		owned := func() *gorm.DB { return tx.Model(&DeviceGroup{}).Where("owner_id=? AND type=?", uid, GroupOut) }
 		var n int64
 		if err := owned().Where("id IN ?", req.IDs).Count(&n).Error; err != nil {
@@ -385,7 +408,7 @@ func handlePersonalBatch(c *gin.Context) {
 		fail(c, 400, invalid.Error())
 		return
 	}
-	if !dbFail(c, err) {
+	if !writeFailed(c, err, "出口不存在") {
 		c.JSON(200, gin.H{"ok": true})
 	}
 }

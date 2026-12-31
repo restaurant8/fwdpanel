@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -75,10 +76,13 @@ type udpSession struct {
 	ready        sync.Cond
 	up           net.Conn
 	closed       bool
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func newUDPSession(total *atomic.Int64) *udpSession {
 	s := &udpSession{socketBytes: total}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.ready.L = &s.mu
 	return s
 }
@@ -90,7 +94,7 @@ func (s *udpSession) enqueue(data []byte) bool {
 	defer s.mu.Unlock()
 	n := packetCapacity(len(data))
 	if s.closed || s.count >= udpSetupPackets || (s.up != nil && s.count >= udpActivePackets) ||
-		s.bytes+n > udpSessionBytes || s.socketBytes.Load()+int64(n) > udpSocketBytes {
+		s.bytes+n > udpSessionBytes || s.socketBytes.Load()+int64(n) > udpSocketBytes || !udpResources.reserve(int64(n)) {
 		return false
 	}
 	p := queuePacket(data)
@@ -125,6 +129,7 @@ func (s *udpSession) dequeue() *queuedPacket {
 	s.count--
 	s.bytes -= cap(p.data)
 	s.socketBytes.Add(-int64(cap(p.data)))
+	udpResources.pending.Add(-int64(cap(p.data)))
 	return p
 }
 
@@ -146,10 +151,12 @@ func (s *udpSession) stop() {
 		return
 	}
 	s.closed = true
+	s.cancel()
 	s.ready.Signal()
 	pending, up := s.head, s.up
 	s.head, s.tail, s.up = nil, nil, nil
 	s.socketBytes.Add(-int64(s.bytes))
+	udpResources.pending.Add(-int64(s.bytes))
 	s.count, s.bytes = 0, 0
 	s.mu.Unlock()
 	for pending != nil {

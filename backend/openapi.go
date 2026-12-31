@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"net/http"
+
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // 探针开放接口：给监控脚本、机器人等外部程序用，不需要登录。
@@ -21,21 +25,34 @@ func openAuth(c *gin.Context) {
 	if key == "" {
 		key = bearer(c)
 	}
+	if c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10)
+	}
+	// 只累计鉴权失败，超过预算后先拒绝再查库。独立命名空间避免拖累网页登录。
+	source := "probe:" + c.ClientIP()
+	if loginLimiter.blocked(source) {
+		fail(c, 429, "操作太频繁，请稍后再试")
+		return
+	}
 	var u User
-	if key == "" || db.First(&u, "api_key = ?", key).Error != nil {
-		// 密钥错误也算进登录频率限制，防止被拿来猜密钥
-		if !loginLimiter.allow(c.ClientIP()) {
+	err := gorm.ErrRecordNotFound
+	if key != "" && len(key) <= 64 {
+		err = db.WithContext(c.Request.Context()).First(&u, "api_key = ?", key).Error
+	}
+	if authLookupFailed(c, err) {
+		return
+	}
+	if err != nil || u.APIKey != key || !u.Enabled || (!u.Admin && !u.usable()) {
+		if !loginLimiter.allow(source) {
 			fail(c, 429, "操作太频繁，请稍后再试")
 			return
 		}
-		fail(c, 401, "API 密钥无效")
+		fail(c, 401, "API 密钥无效或账号不可用")
 		return
 	}
-	if !u.Enabled {
-		fail(c, 401, "账号不可用")
-		return
-	}
+	c.Header("Cache-Control", "no-store")
 	c.Set("user", &u)
+	c.Set("probe_request", true)
 	c.Next()
 }
 
@@ -53,7 +70,11 @@ func statusVisible(g *DeviceGroup, u *User) bool {
 	if g.HideInStatus == 2 || (g.HideInStatus == 1 && !u.Admin) || g.Type == GroupChain {
 		return false
 	}
-	return u.Admin || groupAllowsUser(g, u)
+	// 调度器与质量报表使用无用户 ID 的内部管理员视图，真实管理员仍需启用。
+	if u.Admin {
+		return u.ID == 0 || u.Enabled
+	}
+	return u.usable() && groupAllowsUser(g, u)
 }
 
 func handleOpenNode(c *gin.Context) {
@@ -78,7 +99,27 @@ func handleGetProbeAPI(c *gin.Context) {
 }
 
 func setProbeAPIKey(c *gin.Context, key string) {
-	if dbFail(c, db.Model(me(c)).Update("api_key", key).Error) {
+	u := me(c)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var current User
+		if e := lockRow(tx).First(&current, u.ID).Error; e != nil {
+			return e
+		}
+		if !current.Enabled || current.PasswordHash != u.PasswordHash || current.Admin != u.Admin || current.APIKey != u.APIKey {
+			return writeError{409, "凭据已发生变化，请刷新后重试"}
+		}
+		if token := bearer(c); token != "" {
+			s, _, e := sessionUser(tx, token)
+			if errors.Is(e, gorm.ErrRecordNotFound) || e == nil && s.UserID != u.ID {
+				return writeError{401, "登录已过期"}
+			}
+			if e != nil {
+				return e
+			}
+		}
+		return tx.Model(&current).Update("api_key", key).Error
+	})
+	if writeFailed(c, err, "账号不存在") {
 		return
 	}
 	c.JSON(200, gin.H{"key": key})

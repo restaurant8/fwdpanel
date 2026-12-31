@@ -8,11 +8,13 @@ import { fetchManifest, installDefaults, nodeArchs, nodeInstallCommand, validate
 import { nodeProxyStore, withoutInstallProxy } from '../nodeProxyPrefs'
 
 function ConfigBlock({ title, text }: { title: string; text: string }) {
+  const [show, setShow] = useState(false)
   return (
     <>
       <Typography.Paragraph strong copyable={{ text }} style={{ marginBottom: 4 }}>{title}</Typography.Paragraph>
+      <Button size="small" onClick={() => setShow(!show)}>{show ? '隐藏内容' : '显示敏感内容'}</Button>
       <Typography.Paragraph>
-        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 260, overflowY: 'auto' }}>{text}</pre>
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 260, overflowY: 'auto' }}>{show ? text : '内容已隐藏，复制时包含完整凭据'}</pre>
       </Typography.Paragraph>
     </>
   )
@@ -32,7 +34,7 @@ function useCopyCommand(origin: string) {
     try {
       await copyText(text)
       if (!opts.update && remoteHTTPPanel(origin)) message.warning('已复制旧版 HTTP 命令。对接密钥将明文传输，建议先为面板启用 HTTPS。')
-      else message.success('已复制，请在节点服务器以 root 在 Bash 中运行')
+      else message.success('已复制，请在节点服务器以 root 在 Bash 中运行。用完请清理剪贴板。')
       if (sensitive) message.warning('命令包含可还原的代理凭据，请注意剪贴板和终端历史。')
     } catch {
       const show = () => { modal.info({ width: 650, title: '手动复制', content: <ConfigBlock title="安装命令" text={text} /> }) }
@@ -150,7 +152,7 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
             placeholder="例如 socks5://user:pass@host:1080" value={opts.installProxyURL ?? ''} onChange={e => change({ installProxyURL: e.target.value })} />
         </Form.Item>}
       </>}
-      <Form.Item label="通信代理" extra="用于节点同步、控制和面板下发的升级。支持 HTTP、HTTPS、SOCKS5、SOCKS5H、SS、Trojan 和 TUIC v5。">
+      <Form.Item label="通信代理" extra="仅用于节点同步、控制和面板下发的升级，业务转发不经过此代理。支持 HTTP、HTTPS、SOCKS5、SOCKS5H、SS、Trojan 和 TUIC v5。">
         <Select aria-label="通信代理" value={opts.communication} onChange={communication => change({ communication, communicationURL: undefined })} options={[
           { value: 'preserve', label: '保留现有设置' }, { value: 'prompt', label: '在节点终端输入并保存链接' },
           { value: 'preset', label: '预填通信代理链接' },
@@ -166,6 +168,9 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
         {opts.communication === 'prompt' && <Typography.Text type="secondary">运行命令时在节点终端隐藏输入通信代理链接。</Typography.Text>}
         {opts.communication === 'clear' && <Alert type="warning" showIcon message="执行此命令会清除节点通信代理。此操作仅限本次命令。" />}
         {opts.update && <Alert type="info" showIcon message="升级保留原服务的面板、组密钥和启动参数。通信代理按上方选项处理。" />}
+        <Typography.Text type="secondary">
+          新安装默认关闭终端和远程卸载。使用新版安装器对接后，在节点服务器输入 <Typography.Text code>fwd</Typography.Text>，选择对应服务和「通信代理」即可修改。保存并重启会中断该节点现有连接。
+        </Typography.Text>
         {memory.error && <Alert type="error" showIcon message={memory.error} action={<Button size="small" onClick={() => setMemory({})}>仅用本次设置</Button>} />}
         {includesCredentials(opts) && <Alert type="warning" showIcon message="命令包含可还原的代理凭据。请保护剪贴板和终端历史，勿分享命令。" />}
         {(canRemember || memory.saved || memory.error) && <>

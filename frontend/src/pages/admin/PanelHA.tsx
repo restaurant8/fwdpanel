@@ -85,7 +85,7 @@ export default function PanelHA() {
             : '流复制副本 ' + db.streaming + ' 台，同步副本 ' + db.sync + ' 台'}</span>
       </div>
       <Typography.Text type="secondary">
-        每 5 秒刷新。显示最近 24 小时上报过心跳的实例，主控租约为 {data.lease_seconds} 秒。节点重连进度见下方通信地址。
+        每 5 秒刷新。显示最近 24 小时上报过心跳的实例，主控租约为 {data.lease_seconds} 秒。节点重连进度见「节点通信」。
       </Typography.Text>
     </Card>
   )

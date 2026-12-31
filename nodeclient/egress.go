@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,9 @@ import (
 
 // egressRule 是出口上一条规则的许可：允许连接哪些目标，以及（链式出口时）要转交给哪个下一跳。
 type egressRule struct {
+	user                 uint
+	publicOnly           bool
+	sendPP               int
 	fromPeers            *peerPins
 	originTLS            bool
 	originName           string
@@ -30,6 +34,8 @@ type egressRule struct {
 }
 
 type egressCfg struct {
+	protocol   string
+	native     bool
 	requireTLS bool
 	tlsClients map[string]bool
 	key        string
@@ -38,6 +44,10 @@ type egressCfg struct {
 
 // egress 在隧道端口上接受入口（或上一跳链式出口）的连接，并替它们连接目标。
 type egress struct {
+	flowMu    sync.Mutex
+	flows     map[uint]map[*egressFlow]struct{}
+	muxPeers  map[*yamux.Session]string
+	udpCancel context.CancelFunc
 	previous  *oldGeneration
 	accepting sync.WaitGroup
 	handling  atomic.Int64
@@ -109,10 +119,14 @@ func (e *egress) apply(r *syncResp) error {
 		for _, t := range rule.Targets {
 			m[t] = true
 		}
-		rules[rule.ID] = &egressRule{fromPeers: rule.fromPeers, targets: m, next: rule.Next, originTLS: rule.OriginTLS, originName: rule.OriginName,
+		rules[rule.ID] = &egressRule{user: rule.UserID, publicOnly: rule.PublicOnly, sendPP: rule.SendPP, fromPeers: rule.fromPeers, targets: m, next: rule.Next, originTLS: rule.OriginTLS, originName: rule.OriginName,
 			failover: rule.LB == "failover" && len(m) > 1, maxFail: rule.MaxFail, failTimeout: rule.FailTimeout}
 	}
-	e.cfg.Store(&egressCfg{key: r.TunnelKey, rules: rules, tlsClients: clients, requireTLS: tlsProtocol(r.TunnelProto)})
+	proto := r.TunnelProto
+	if tlsProtocol(proto) {
+		proto = "tls"
+	}
+	e.publish(&egressCfg{protocol: proto, native: r.EnableUDP, key: r.TunnelKey, rules: rules, tlsClients: clients, requireTLS: tlsProtocol(r.TunnelProto)})
 	e.setReverse(r)
 
 	e.wanted = r
@@ -269,16 +283,22 @@ func (e *egress) listenTransport(kind string, port int, alpn []string) (net.List
 			defer e.lostBinding(kind, ln)
 			defer e.accepting.Done()
 			generation.wait()
+			var delay time.Duration
 			for {
 				c, err := ln.Accept()
 				if err != nil {
+					if retryListen(err, &delay) {
+						continue
+					}
 					return
 				}
-				if e.selected.Load() != kind {
+				delay = 0
+				ip := peerAddr(c)
+				if e.selected.Load() != kind || !tunnelHandshakes.acquire(ip) {
 					c.Close()
 					continue
 				}
-				go e.handle(c)
+				go e.handlePending(c, func() { tunnelHandshakes.release(ip) })
 			}
 		}()
 	}
@@ -325,13 +345,23 @@ func (e *egress) stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closeListeners()
-	e.cfg.Store(nil)
+	e.publish(nil)
 	e.wanted = nil
 	e.faults = 0
 }
 
 // handle 处理一条新的隧道连接：要么是连接复用会话（上面跑很多条流），要么是单条转发。
-func (e *egress) handle(c net.Conn) {
+func (e *egress) handle(c net.Conn) { e.handlePending(c, nil) }
+func (e *egress) handlePending(c net.Conn, release func()) {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	if e.retiring.Load() {
+		c.Close()
+		return
+	}
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	// 在读取握手行前记录 TLS 身份。预读的首包可能使连接被 peekConn 包装。
 	var peer string
@@ -347,12 +377,16 @@ func (e *egress) handle(c net.Conn) {
 		c.Close()
 		return
 	}
+	if release != nil {
+		release()
+		release = nil
+	}
 	if !strings.HasPrefix(line, "MUX ") {
 		e.serve(c, line, peer)
 		return
 	}
 	cfg := e.cfg.Load()
-	if cfg == nil || (cfg.requireTLS && peer == "") || (peer != "" && !cfg.tlsClients[peer]) || !verifyMux(line, cfg.key) {
+	if cfg == nil || (cfg.requireTLS && peer == "") || (peer != "" && !cfg.tlsClients[peer]) || !verifyMux(line, cfg.key, peer == "" && env.requireNonce) {
 		c.Write([]byte("DENY 签名错误（密钥不一致，或两台机器的时间相差过大）\n"))
 		c.Close()
 		return
@@ -372,6 +406,10 @@ func (e *egress) handle(c net.Conn) {
 		return
 	}
 	defer sess.Close()
+	if !e.registerMux(cfg, peer, sess) {
+		return
+	}
+	defer e.releaseMux(sess)
 	e.sessions.Store(sess, sync.OnceFunc(func() { go retireSession(sess) }))
 	defer e.sessions.Delete(sess)
 	if e.retiring.Load() {
@@ -398,14 +436,21 @@ func (e *egress) handle(c net.Conn) {
 
 // serve 处理一次转发请求。line 是已经读到的握手行。
 func (e *egress) serve(c net.Conn, line, peer string) {
+	c.SetDeadline(time.Time{})
 	reject := func(msg string) {
+		c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		c.Write([]byte(msg + "\n"))
 		c.Close()
+	}
+	if e.retiring.Load() {
+		reject("DENY 正在排空")
+		return
 	}
 	var err error
 	var hello tunnelHello
 	cfg := e.cfg.Load()
-	if json.Unmarshal([]byte(line), &hello) != nil || cfg == nil || !hello.verify(cfg.key) {
+	if json.Unmarshal([]byte(line), &hello) != nil || cfg == nil || !hello.verify(cfg.key) ||
+		(peer == "" && env.requireNonce && hello.Nonce == "") || (hello.Nonce != "" && !plaintextNonces.accept(hello.Nonce, hello.TS)) {
 		reject("DENY 签名错误（密钥不一致，或两台机器的时间相差过大）")
 		return
 	}
@@ -416,10 +461,20 @@ func (e *egress) serve(c net.Conn, line, peer string) {
 	}
 	// 长寿命 MUX 会话每次开流均按最新的规则来源重新授权。
 	if (cfg.requireTLS && peer == "") || (peer != "" && !rule.fromPeers.accepts(peer)) {
-		reject("DENY 目标规则未授权此节点")
+		reject("DENY 此节点未获规则授权")
 		return
 	}
 	isUDP := hello.Net == "udp"
+	if isUDP {
+		if rule.originTLS || !udpResources.acquire(rule.user, hello.Rule) {
+			reject("DENY UDP 不可用")
+			return
+		}
+		defer udpResources.release(rule.user, hello.Rule)
+	} else if hello.Net != "tcp" {
+		reject("DENY 不支持的网络类型")
+		return
+	}
 
 	var up net.Conn
 	switch {
@@ -427,13 +482,13 @@ func (e *egress) serve(c net.Conn, line, peer string) {
 		// 链式出口的中间一跳：原样转交给下一跳，UDP 的分帧也保持不变
 		up, err = dialTunnel(rule.next, hello)
 	case isUDP:
-		up, err = dialOut("udp", hello.Target, dialTimeout)
+		up, err = dialRuleTarget(context.Background(), "udp", hello.Target, rule.publicOnly)
 	default:
 		if rule.failover && egressDown(hello.Target) {
 			reject("ERR 目标暂时不可用")
 			return
 		}
-		up, err = dialOut("tcp", hello.Target, dialTimeout)
+		up, err = dialRuleTarget(context.Background(), "tcp", hello.Target, rule.publicOnly)
 		if err != nil && rule.failover {
 			targetResult(hello.Target, err, rule.maxFail, rule.failTimeout)
 		}
@@ -448,6 +503,7 @@ func (e *egress) serve(c net.Conn, line, peer string) {
 	}
 	if hello.PP > 0 && !isUDP && rule.next == nil {
 		// 最后一跳负责把客户端的真实地址告诉目标
+		up.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		if _, err := up.Write(ppHeader(hello.PP, hello.Src, hello.Dst)); err != nil {
 			up.Close()
 			reject("ERR " + err.Error())
@@ -455,6 +511,9 @@ func (e *egress) serve(c net.Conn, line, peer string) {
 		}
 	}
 	if !isUDP && rule.next == nil {
+		if hello.PP > 0 {
+			up.SetWriteDeadline(time.Time{})
+		}
 		if rule.originTLS {
 			up, err = originTLS(up, hello.Target, rule.originName)
 		}
@@ -466,6 +525,14 @@ func (e *egress) serve(c net.Conn, line, peer string) {
 			return
 		}
 	}
+	flow := &egressFlow{tun: c, up: up, target: hello.Target, peer: peer}
+	if !e.registerFlow(cfg, hello.Rule, flow) {
+		abortConn(up)
+		reject("DENY 规则授权已变更")
+		return
+	}
+	defer e.releaseFlow(hello.Rule, flow)
+	c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if _, err := c.Write([]byte("OK\n")); err != nil {
 		c.Close()
 		up.Close()
@@ -473,11 +540,11 @@ func (e *egress) serve(c net.Conn, line, peer string) {
 	}
 	c.SetDeadline(time.Time{})
 	if isUDP && rule.next == nil {
-		relayUDP(c, up, hello.Rule, true)
+		relayDatagrams(c, up, hello.Rule, true, udpIdle, rule.sendPP == 3, false)
 		return
 	}
 	if isUDP {
-		relayCounted(c, up, hello.Rule, nil, &udpConns) // 链式出口的中间一跳，转交的是 UDP 流量
+		relayDatagrams(c, up, hello.Rule, true, udpIdle, rule.sendPP == 3, true)
 		return
 	}
 	relay(c, up, hello.Rule, nil)

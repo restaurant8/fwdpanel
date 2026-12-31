@@ -10,6 +10,7 @@ import {
   progressLabel, readOperations, reasons, stages,
 } from './operationsMetrics'
 import { useHistoryRequest } from './useHistory'
+import { usePerformanceMode } from './usePerformanceMode'
 import OperationPolicy from './OperationPolicy'
 import OperationTable, { measurement } from './OperationTable'
 import QualityReport from './QualityReport'
@@ -142,10 +143,11 @@ function Events({ rows, now, filtered }: { rows: OperationEvent[]; now: number; 
 
 export default function Operations() {
   const { token } = theme.useToken()
+  const { intervals } = usePerformanceMode()
   const [auto, setAuto] = useState(true)
   const [params, setParams] = useSearchParams()
   const report = useRef<HTMLDivElement>(null)
-  const { data, error, loading, refresh, reload } = useHistoryRequest('/admin/operations', readOperations, auto, 5000)
+  const { data, error, loading, refresh, reload } = useHistoryRequest('/admin/operations', readOperations, auto, intervals.routes)
   const selection = useMemo(() => operationFilters(params), [params])
   const filtered = !!(selection.source_id || selection.group_id || selection.transport)
   const view = useMemo(() => data && operationView(data, selection), [data, selection])
@@ -163,7 +165,7 @@ export default function Operations() {
         <div className="rh-controls">
           {data && <span className="rh-caption">{data.updated_at ? '更新于 ' + timeLabel(data.updated_at, false, true) : '等待首次采样'}</span>}
           <label className="rh-inline"><Switch aria-label="自动刷新" checked={auto} size="small"
-            onChange={(on) => { setAuto(on); if (on) void refresh() }} />每 5 秒刷新</label>
+            onChange={(on) => { setAuto(on); if (on) void refresh() }} />每 {intervals.routes / 1000} 秒刷新</label>
           <Button icon={<ReloadOutlined spin={loading} />} disabled={loading} onClick={refresh}>刷新</Button>
         </div>
       </div>

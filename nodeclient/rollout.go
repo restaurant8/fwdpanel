@@ -119,7 +119,7 @@ func upgradeAllowed(enable bool, panel string) bool {
 	if !enable || blockSystemCommands() {
 		return false
 	}
-	return trustedPanelURL(panel)
+	return trustedIdentitySource(panel)
 }
 
 // 只在当前用户控制的安装目录内替换普通文件，不跟随软链，不放宽文件权限。
@@ -321,7 +321,7 @@ func (c *control) queueUpgrade(m ctlMsg) {
 		}
 	case !c.maintenance.TryLock():
 		c.upgradeAck(j, "busy")
-	case c.uninstallInProgress():
+	case s.previous.Load() != nil || c.uninstallInProgress():
 		c.maintenance.Unlock()
 		c.upgradeAck(j, "busy")
 	default:

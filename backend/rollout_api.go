@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -21,6 +22,7 @@ type rolloutTarget struct {
 }
 
 type rolloutRequest struct {
+	probe         bool
 	Action        string          `json:"action"`
 	Targets       []rolloutTarget `json:"targets"`
 	BatchSize     int             `json:"batch_size"`
@@ -157,9 +159,15 @@ func handleRollouts(c *gin.Context) {
 }
 
 func createRollout(tx *gorm.DB, u *User, r rolloutRequest, now int64) (RolloutPlan, error) {
-	p := RolloutPlan{Action: r.Action, Operator: u.Username, State: "running", TargetVersion: r.TargetVersion,
+	p := RolloutPlan{Action: r.Action, Operator: u.Username, OperatorID: u.ID, State: "running", TargetVersion: r.TargetVersion,
 		BatchSize: r.BatchSize, IntervalSec: r.IntervalSec, VerifySec: r.VerifySec, WaitSec: r.WaitSec,
 		CreatedAt: now, UpdatedAt: now, NextAt: now, Message: "预检通过，等待首批执行"}
+	if r.probe {
+		if u.APIKey == "" {
+			return p, errRolloutUnavailable
+		}
+		p.OperatorKeyHash = rolloutKeyHash(u.APIKey)
+	}
 	if !r.valid() {
 		return p, errRolloutUnavailable
 	}
@@ -169,6 +177,12 @@ func createRollout(tx *gorm.DB, u *User, r rolloutRequest, now int64) (RolloutPl
 	serviceMu.Lock()
 	defer serviceMu.Unlock()
 	err := tx.Transaction(func(t *gorm.DB) error {
+		if ok, err := validServiceOperator(t, p.OperatorID, p.OperatorKeyHash); err != nil || !ok {
+			if err != nil {
+				return err
+			}
+			return errRolloutUnavailable
+		}
 		rows, err := serviceFleet(t, u, now, false)
 		if err != nil {
 			return err
@@ -218,6 +232,7 @@ func createRollout(tx *gorm.DB, u *User, r rolloutRequest, now int64) (RolloutPl
 		}
 		return t.CreateInBatches(&p.Items, 40).Error
 	})
+	rolloutWake.afterCommit(err)
 	return p, err
 }
 
@@ -310,6 +325,9 @@ func handleBatchHealing(c *gin.Context) {
 		return nil
 	})
 	serviceMu.Unlock()
+	if count > 0 {
+		serviceWake.afterCommit(err)
+	}
 	if !rolloutFailure(c, err) {
 		c.JSON(200, gin.H{"updated": count})
 	}
@@ -335,7 +353,7 @@ func legacyUpgradePlan(c *gin.Context, id uint) {
 	if rolloutFailure(c, err) {
 		return
 	}
-	r := rolloutRequest{Action: "upgrade", TargetVersion: nodeVersion, BatchSize: 1, IntervalSec: 10, VerifySec: 15, WaitSec: 120}
+	r := rolloutRequest{probe: strings.Contains(c.FullPath(), "/open/"), Action: "upgrade", TargetVersion: nodeVersion, BatchSize: 1, IntervalSec: 10, VerifySec: 15, WaitSec: 120}
 	skipped := 0
 	for _, n := range rows {
 		if id != 0 && n.ID != id {

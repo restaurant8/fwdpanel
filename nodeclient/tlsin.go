@@ -12,15 +12,18 @@ import (
 // TLS 入站：入口自己完成 TLS 握手，把里面的明文流量按规则转发。
 // 仅支持模式 1（独立 TLS 端口）。
 type tlsCfg struct {
-	Shape          []int    `json:"shape"`
-	Mode           int      `json:"mode"`
-	SNIs           []string `json:"snis"`
-	EmptySNI       bool     `json:"empty_sni"`
-	ForceEmptySNI  bool     `json:"force_empty_sni"`
-	ALPN           []string `json:"alpn"`
-	Cert           string   `json:"cert"`
-	Key            string   `json:"key"`
-	RejectEmptySNI bool     `json:"reject_empty_sni"`
+	certMu                sync.Mutex
+	cachedCert, cachedKey string
+	parsed                *tls.Certificate
+	Shape                 []int    `json:"shape"`
+	Mode                  int      `json:"mode"`
+	SNIs                  []string `json:"snis"`
+	EmptySNI              bool     `json:"empty_sni"`
+	ForceEmptySNI         bool     `json:"force_empty_sni"`
+	ALPN                  []string `json:"alpn"`
+	Cert                  string   `json:"cert"`
+	Key                   string   `json:"key"`
+	RejectEmptySNI        bool     `json:"reject_empty_sni"`
 }
 
 func tlsModeOf(c *ruleCfg) int {
@@ -32,7 +35,7 @@ func tlsModeOf(c *ruleCfg) int {
 
 func (t *tlsCfg) hasSNI(sni string) bool {
 	for _, s := range t.SNIs {
-		if s == sni {
+		if strings.EqualFold(s, sni) {
 			return true
 		}
 	}
@@ -42,19 +45,21 @@ func (t *tlsCfg) hasSNI(sni string) bool {
 var (
 	defaultCertOnce sync.Once
 	defaultCert     *tls.Certificate
-	certCache       sync.Map // 证书 PEM -> *tls.Certificate
 )
 
-// certFor 返回规则配置的证书；没配置或解析失败时用本进程自动生成的自签证书。
+// 仅在当前规则快照上缓存已解析的证书，轮换配置后旧私钥可随旧连接释放。
+// 未指定证书可用自签证书。显式配置无效时拒绝握手，不能悄悄回退或复用旧私钥。
 func certFor(t *tlsCfg) *tls.Certificate {
-	if t != nil && t.Cert != "" {
-		if c, ok := certCache.Load(t.Cert); ok {
-			return c.(*tls.Certificate)
+	if t != nil && (t.Cert != "" || t.Key != "") {
+		t.certMu.Lock()
+		defer t.certMu.Unlock()
+		if t.cachedCert != t.Cert || t.cachedKey != t.Key {
+			t.cachedCert, t.cachedKey, t.parsed = t.Cert, t.Key, nil
+			if cert, err := tls.X509KeyPair([]byte(t.Cert), []byte(t.Key)); err == nil {
+				t.parsed = &cert
+			}
 		}
-		if c, err := tls.X509KeyPair([]byte(t.Cert), []byte(t.Key)); err == nil {
-			certCache.Store(t.Cert, &c)
-			return &c
-		}
+		return t.parsed
 	}
 	defaultCertOnce.Do(func() { defaultCert, _ = selfSignedCert() })
 	return defaultCert

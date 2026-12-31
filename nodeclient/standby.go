@@ -127,6 +127,9 @@ func connectStandby(cfg *ruleCfg, dial directDial, grace time.Duration) (net.Con
 					slot = 1
 				}
 				launch(slot)
+				if slot == 0 && active[1] < 0 && after != nil {
+					timer.Reset(grace)
+				}
 				if attempts == len(targets) {
 					after = nil
 				}

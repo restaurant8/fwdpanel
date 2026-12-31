@@ -47,7 +47,10 @@ func (g *responseGuard) Read(p []byte) (int, error) {
 		if _, err := g.r.Peek(1); err != nil {
 			return 0, err
 		}
-		g.SetReadDeadline(time.Now().Add(time.Second))
+		if g.SetReadDeadline(time.Now().Add(time.Second)) != nil {
+			g.Close()
+			return 0, errInboundBlocked
+		}
 		reject := rejectHeader(g.r, g.shape)
 		g.SetReadDeadline(time.Time{})
 		g.shape = nil
@@ -70,7 +73,10 @@ func rejectHeader(r *bufio.Reader, shape []int) bool {
 			return false
 		}
 		p, err := r.Peek(12)
-		if err != nil || !bytes.HasPrefix(p, []byte("HTTP/1.")) || p[8] != ' ' {
+		if err != nil {
+			return true
+		}
+		if !bytes.HasPrefix(p, []byte("HTTP/1.")) || p[8] != ' ' {
 			return false
 		}
 		for _, b := range p[9:12] {
@@ -87,7 +93,10 @@ func rejectHeader(r *bufio.Reader, shape []int) bool {
 			return false
 		}
 		h, err := r.Peek(5)
-		if err != nil || h[1] != 3 || h[2] > 4 {
+		if err != nil {
+			return true
+		}
+		if h[1] != 3 || h[2] > 4 {
 			return false
 		}
 		if slices.Contains(shape, 2) {
@@ -96,8 +105,8 @@ func rejectHeader(r *bufio.Reader, shape []int) bool {
 		if h[0] != 22 {
 			return false
 		}
-		p, err := r.Peek(5 + int(binary.BigEndian.Uint16(h[3:])))
-		return err == nil && oldServerHello(p[5:])
+		p, ok := peekHandshake(r, 2)
+		return !ok || oldServerHello(p)
 	}
 	return false
 }

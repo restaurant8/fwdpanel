@@ -49,6 +49,16 @@ function Status({ n, now }: { n: ServiceNode; now: number }) {
     <small>{n.connected ? '控制已连接' : '控制未连接'}</small>
     {hasReport(n) ? <>
       <small>上报 {timeLabel(n.reported_at, false, true)}</small>
+      {n.state !== 'stale' && <>
+        <small>{n.hot_upgrade ? '可热升级并接管 TCP' : n.hot_block || (n.upgrade_enabled ? '等待空闲升级' : '未授权升级')}</small>
+        {!!n.draining && <small>旧进程正在排空 {n.draining} 个连接</small>}
+        <details>
+          <summary>本机远程授权</summary>
+          <small>重启{n.restart_enabled ? '已授权' : '未授权'} · 升级{n.upgrade_enabled ? '已授权' : '未授权'}</small>
+          <small>终端{n.terminal_enabled ? '已授权' : '未授权'} · 卸载{n.uninstall_enabled ? '已授权' : '未授权或服务不支持'}</small>
+          <small>在节点运行 <code>fwd</code>，选本机设置（8），可分别设置重启（4）、升级（5）、终端（6）和卸载（7）。修改后需重启服务。</small>
+        </details>
+      </>}
       {n.faults > 0 && <small className="rh-warning">
         监听失败 {n.faults} 项{n.fault_since > 0 && ' · 已持续 ' + duration(Math.max(0, now - n.fault_since))}
       </small>}

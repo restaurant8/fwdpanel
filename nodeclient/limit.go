@@ -1,6 +1,8 @@
 package main
 
 import (
+	"container/list"
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,47 +11,104 @@ import (
 // bucket 是一个令牌桶，rate 为字节/秒，0 表示不限速。最多攒 1 秒的突发量。
 type bucket struct {
 	enabled atomic.Bool
+	step    atomic.Int64
 	mu      sync.Mutex
 	rate    float64
 	tokens  float64
 	last    time.Time
+	queue   list.List
 }
 
-// wait 消耗 n 字节的额度，额度不够时睡到补足为止。
-func (b *bucket) wait(n int) {
-	// 不限速时不与同一用户的其他会话争锁。开关在同步时随实际速率更新。
-	if !b.enabled.Load() {
-		return
+// 只让队首使用一个定时器。后来的连接不会透支已有额度，撤销时能直接离队。
+// 大包分段取得令牌，每次最多占用约 50ms 的份额，再把机会交给其他等待者。
+func (b *bucket) waitUntil(ctx context.Context, n int) bool {
+	if !b.enabled.Load() || n <= 0 {
+		return true
 	}
 	b.mu.Lock()
-	if b.rate <= 0 {
+	defer b.mu.Unlock()
+	left := float64(n)
+	var wake chan struct{}
+	var elem *list.Element
+	remove := func() {
+		head := elem == b.queue.Front()
+		b.queue.Remove(elem)
+		if head {
+			b.wakeHead()
+		}
+	}
+	for {
+		if b.rate <= 0 || ctx.Err() != nil {
+			if elem != nil {
+				remove()
+			}
+			return ctx.Err() == nil
+		}
+		if b.queue.Front() == elem {
+			now := time.Now()
+			if !b.last.IsZero() {
+				b.tokens = min(b.rate, b.tokens+now.Sub(b.last).Seconds()*b.rate)
+			}
+			b.last = now
+			quantum := min(left, max(1, b.rate/20))
+			if b.tokens >= quantum {
+				left -= quantum
+				b.tokens -= quantum
+				if left <= 0 {
+					if elem != nil {
+						remove()
+					}
+					return true
+				}
+				if elem != nil && b.queue.Len() > 1 {
+					b.queue.MoveToBack(elem)
+					b.wakeHead()
+				}
+				continue
+			}
+		}
+		if elem == nil {
+			wake = make(chan struct{}, 1)
+			elem = b.queue.PushBack(wake)
+		}
+		var timer *time.Timer
+		var ready <-chan time.Time
+		if b.queue.Front() == elem {
+			bytes := min(left, max(1, b.rate/20)) - b.tokens
+			timer = time.NewTimer(time.Duration(bytes / b.rate * float64(time.Second)))
+			ready = timer.C
+		}
 		b.mu.Unlock()
-		return
-	}
-	now := time.Now()
-	if !b.last.IsZero() {
-		b.tokens += now.Sub(b.last).Seconds() * b.rate
-	}
-	if b.tokens > b.rate {
-		b.tokens = b.rate
-	}
-	b.last = now
-	b.tokens -= float64(n)
-	var d time.Duration
-	if b.tokens < 0 {
-		d = time.Duration(-b.tokens / b.rate * float64(time.Second))
-	}
-	b.mu.Unlock()
-	if d > 0 {
-		time.Sleep(d)
+		select {
+		case <-ready:
+		case <-wake:
+		case <-ctx.Done():
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		b.mu.Lock()
 	}
 }
+
+func (b *bucket) wakeHead() {
+	if elem := b.queue.Front(); elem != nil {
+		select {
+		case elem.Value.(chan struct{}) <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (b *bucket) wait(n int) { b.waitUntil(context.Background(), n) }
 
 func (b *bucket) setRate(r float64) {
 	b.mu.Lock()
 	if b.rate != r {
 		b.rate, b.tokens, b.last = r, 0, time.Time{}
+		b.step.Store(int64(min(32768, max(1, r/20))))
 		b.enabled.Store(r > 0)
+		b.wakeHead()
 	}
 	b.mu.Unlock()
 }
@@ -100,15 +159,14 @@ func bindLimits(c *ruleCfg) []*limPair {
 func trimLimits(want map[uint]*ruleCfg) {
 	limMu.Lock()
 	defer limMu.Unlock()
-	if len(limiters) <= len(want) {
-		return
-	}
 	users := make(map[uint]bool, len(want))
 	for _, c := range want {
 		users[c.UserID] = true
 	}
 	for k := range limiters {
 		if (k.user && !users[k.id]) || (!k.user && want[k.id] == nil) {
+			limiters[k].up.setRate(0)
+			limiters[k].down.setRate(0)
 			delete(limiters, k)
 		}
 	}
@@ -176,5 +234,8 @@ func (t *ipTracker) release(user uint, ip string) {
 	m := t.m[user]
 	if m[ip]--; m[ip] <= 0 {
 		delete(m, ip)
+		if len(m) == 0 {
+			delete(t.m, user)
+		}
 	}
 }

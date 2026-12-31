@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   App as AntApp, Alert, Button, Card, Collapse, Drawer, Empty, FloatButton, Input, InputNumber, List, Modal, Popconfirm,
   Select, Space, Switch, Table, Tag, Tooltip, Typography,
@@ -12,6 +12,7 @@ import { api, Group, isOutType, NamedGroup, Rule, RuleTLS } from '../api'
 import { useAuth } from '../App'
 import { copyText, errMsg, fmtGiB, fmtSpeed, fmtTime, fmtTraffic, MBPS } from '../util'
 import { Field } from '../components/ui'
+import { useVisibleInterval } from './admin/useVisibleInterval'
 
 const statusTag: Record<Rule['status'], { color: string; text: string }> = {
   ok: { color: 'success', text: '正常' },
@@ -103,29 +104,42 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
   // 管理员从「用户管理」进来时看的是某个用户的规则
   const scopeAll = !!ofUser || !!all
   const adminView = scopeAll
+  const loadingId = useRef(0)
+  const diagnosticId = useRef(0)
+  const mutating = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const submit = async (action: () => Promise<unknown>) => {
+    if (mutating.current) return
+    mutating.current = true
+    setSaving(true)
+    try { await action() }
+    finally { mutating.current = false; setSaving(false) }
+  }
   const load = useCallback(async () => {
+    const requestId = ++loadingId.current
     try {
       const [r, g, rg] = await Promise.all([
         api<Rule[]>('GET', `/rules${scopeAll ? '?all=1' : ''}`),
         api<Group[]>('GET', '/groups'),
         api<NamedGroup[]>('GET', '/rulegroups'),
       ])
+      if (requestId !== loadingId.current) return
       setRules(ofUser ? r.filter((x) => x.user_id === ofUser.id) : r)
       setGroups(g)
       setRuleGroups(rg)
     } catch (e) {
-      message.error(errMsg(e))
+      if (requestId === loadingId.current) message.error(errMsg(e))
     } finally {
-      setLoading(false)
+      if (requestId === loadingId.current) setLoading(false)
     }
   }, [scopeAll, ofUser, message])
 
   // 规则状态由节点上报，这里定时刷新
   useEffect(() => {
-    load()
-    const t = setInterval(load, 10000)
-    return () => clearInterval(t)
+    void load()
+    return () => { loadingId.current++; diagnosticId.current++ }
   }, [load])
+  useVisibleInterval(load, 10000)
 
   const refresh = async () => {
     setLoading(true)
@@ -203,6 +217,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
     const { speed_mbps, enabled, ...rest } = draft
     const body = {
       ...rest,
+      expected_updated_at: draft.id ? draft.updated_at : undefined,
       listen_port: draft.listen_port || 0,
       speed_limit: Math.round((speed_mbps || 0) * MBPS),
       ip_limit: draft.ip_limit || 0,
@@ -222,11 +237,13 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
 
   // 诊断：让入口节点实际连一次目标，走和真实转发相同的路径
   const runDiag = async (r: Rule) => {
+    const id = ++diagnosticId.current
     setDiag({ rule: r, nodes: null })
     try {
       const res = await api<{ nodes: DiagNode[] }>('POST', `/rules/${r.id}/diagnose`)
-      setDiag({ rule: r, nodes: res.nodes })
+      if (id === diagnosticId.current) setDiag({ rule: r, nodes: res.nodes })
     } catch (e) {
+      if (id !== diagnosticId.current) return
       message.error(errMsg(e))
       setDiag(null)
     }
@@ -516,7 +533,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
       />
 
       {!adminView && (
-        <FloatButton.Group shape="square" style={{ insetInlineEnd: 24, insetBlockEnd: 48 }}>
+        <FloatButton.Group shape="square" style={{ insetInlineEnd: 24, insetBlockEnd: 48, maxHeight: 'calc(100dvh - 120px)', overflowY: 'auto', overscrollBehavior: 'contain' }}>
           {float(<FolderAddOutlined />, '分组', () => setGroupsOpen(true))}
           {float(<FileAddOutlined />, '单条', () => openEdit({}))}
           {float(<FileAddOutlined />, '批量', openImport)}
@@ -533,8 +550,9 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
       <Modal
         title={draft?.id ? '编辑规则' : '添加规则'}
         open={!!draft} centered closable={false}
-        onOk={save}
-        onCancel={() => setDraft(null)}
+        confirmLoading={saving}
+        onOk={() => submit(save)}
+        onCancel={() => !saving && setDraft(null)}
         width={416}
         className="tight-form rule-editor"
         destroyOnClose
@@ -748,7 +766,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
       <Modal title={<Space>{imp.update?'批量导入（修改）':'批量导入'}
         <Tooltip title={imp.update?'切换为批量导入':'切换为批量导入（修改）'}>
           <Button type="link" size="small" aria-label="切换导入模式" icon={<SwapOutlined />} onClick={() => {setImp({...imp,update:!imp.update});setImportErrors([])}}/>
-        </Tooltip></Space>} okText={imp.update?'确认修改':'确定'} open={importOpen} centered closable={false} onOk={runImport} onCancel={() => setImportOpen(false)} width={416} className="tight-form rule-import" destroyOnClose>
+        </Tooltip></Space>} okText={imp.update?'确认修改':'确定'} open={importOpen} centered closable={false} confirmLoading={saving} onOk={() => submit(runImport)} onCancel={() => !saving && setImportOpen(false)} width={416} className="tight-form rule-import" destroyOnClose>
         <Field label="入口">
           <Select style={{ width: '100%' }} options={inOpts} value={imp.in_group_id} onChange={(v) => setImp({ ...imp, in_group_id: v, out_group_id: outOptsFor(v)[0]?.value ?? 0 })} />
         </Field>
@@ -808,7 +826,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
             </div>
             <Space>
               <Button onClick={() => setSw(null)}>取 消</Button>
-              <Button type="primary" onClick={runSwitch}>确 定</Button>
+              <Button type="primary" loading={saving} onClick={() => submit(runSwitch)}>确 定</Button>
             </Space>
           </>
         }
@@ -889,7 +907,7 @@ export default function Rules({ ofUser, all, onBack }: { ofUser?: { id: number; 
         />
       </Modal>
 
-      <Modal title={diag ? `诊断 - ${diag.rule.name}` : ''} open={!!diag} onCancel={() => setDiag(null)} footer={null} width={560}>
+      <Modal title={diag ? `诊断 - ${diag.rule.name}` : ''} open={!!diag} onCancel={() => { diagnosticId.current++; setDiag(null) }} footer={null} width={560}>
         {diag && !diag.nodes && <Typography.Paragraph>正在让入口节点连接目标，最长需要几十秒…</Typography.Paragraph>}
         {diag?.nodes && !diag.nodes.length && (
           <Alert type="warning" message="这条规则的入口组里没有在线节点，无法诊断。" />

@@ -20,7 +20,7 @@ import { schedulingLink } from './schedulingMetrics'
 import GroupAdvanced from './GroupAdvanced'
 
 interface Draft {
-  id?: number; name: string; ugs: string; ratio: number; type?: GroupType; note: string; hide_in_status: number
+  id?: number; version?: string; owner?: number; name: string; ugs: string; ratio: number; type?: GroupType; note: string; hide_in_status: number
   split_out_policy: boolean; out_limit: string; connect_addr: string; port_range: string; direct_policy: number; udp_smart_bind: boolean
   in_limit: string; tunnel_proto?: string; offline_drain: number; failover_group_id: number; hops: (number | undefined)[]
   showHops: boolean
@@ -71,7 +71,7 @@ export default function AdminDeviceGroups() {
 
   const edit = (g: AdminGroup) =>
     setD({
-      ...blank, id: g.id, name: g.name, ugs: g.allow_groups.join(','), ratio: g.ratio, type: g.type, note: g.note,
+      ...blank, id: g.id, version: g.group_version, owner: g.owner_id, name: g.name, ugs: g.allow_groups.join(','), ratio: g.ratio, type: g.type, note: g.note,
       hide_in_status: g.hide_in_status, split_out_policy:g.split_out_policy, out_limit: g.out_limit, connect_addr: g.connect_addr, port_range: g.port_range,
       direct_policy: g.direct_policy, udp_smart_bind: g.udp_smart_bind, in_limit: g.in_limit,
       tunnel_proto: g.tunnel_proto || undefined, offline_drain: g.offline_drain, failover_group_id: g.failover_group_id,
@@ -87,13 +87,25 @@ export default function AdminDeviceGroups() {
       udp_smart_bind: d.udp_smart_bind, in_limit: d.in_limit, tunnel_proto: d.tunnel_proto ?? '', offline_drain: d.offline_drain,
       failover_group_id: d.failover_group_id, hops: d.hops,
     }
-    run(() => (d.id ? api('PUT', `/admin/groups/${d.id}`, body) : api('POST', '/admin/groups', body)).then(() => setD(null)), '保存成功')
+    run(() => (d.id ? api('PUT', `/admin/groups/${d.id}?v=${d.version || ''}`, body) : api('POST', '/admin/groups', body)).then(() => setD(null)), '保存成功')
   }
 
   const typeLabel = (g: AdminGroup) =>
     g.type === 'in' && g.direct_policy > 0 ? `入口(${g.direct_policy === 1 ? '可选' : '强制'}直出)` : groupTypeText[g.type]
   const outOpts = (exceptId?: number) =>
-    groups.filter((g) => g.type === 'out' && g.id !== exceptId).map((g) => ({ value: g.id, label: `${g.name} (#${g.id})` }))
+    groups.filter((g) => g.type === 'out' && g.id !== exceptId && (g.owner_id || 0) === (exceptId ? d?.owner || 0 : 0)).map((g) => ({ value: g.id, label: `${g.name} (#${g.id})` }))
+
+  const remove = async (g: AdminGroup) => {
+    try {
+      await api('DELETE', `/admin/groups/${g.id}`)
+      await load()
+    } catch (e) {
+      modal.error({
+        title: `无法删除设备组「${g.name}」`,
+        content: <div style={{ whiteSpace: 'pre-wrap', maxHeight: '50vh', overflowY: 'auto', overflowWrap: 'anywhere' }}>{errMsg(e)}</div>,
+      })
+    }
+  }
 
   const visible = cat === 'all' ? groups : groups.filter((g) => (g.cat_id || 0) === cat)
   const saveOrder = (rows: AdminGroup[]) => {
@@ -135,7 +147,7 @@ export default function AdminDeviceGroups() {
           {(g.type === 'in' || g.type === 'out') && (
             <Tooltip title="高级设置"><Button icon={<SettingOutlined />} onClick={() => setAdv(g)} /></Tooltip>
           )}
-          <Popconfirm title={`删除设备组「${g.name}」？`} onConfirm={() => run(() => api('DELETE', `/admin/groups/${g.id}`))}>
+          <Popconfirm title={`删除设备组「${g.name}」？`} onConfirm={() => remove(g)}>
             <Tooltip title="删除"><Button icon={<DeleteOutlined />} /></Tooltip>
           </Popconfirm>
         </Space>
@@ -231,7 +243,7 @@ export default function AdminDeviceGroups() {
                 <Field label="负载下线" tip="出口未联系面板超过此时长后会从负载中移除。旧设置为 0 时沿用全局超时。">
                   <InputNumber style={{ width: '100%' }} min={20} max={2147483647} precision={0} addonAfter="秒" value={d.offline_drain} onChange={(v) => set({ offline_drain: v ?? 0 })} />
                 </Field>
-                <Field label="故障转移组" tip="使用双向 TLS 的流量仅切换到同样支持双向 TLS 的备用组。">
+                <Field label="故障转移组" tip="仅可选所有者相同的出口。备用组同样需要允许所属用户和入口。双向 TLS 流量只切换到同样支持双向 TLS 的备用组。">
                   <Select style={{ width: '100%' }} value={d.failover_group_id} onChange={(v) => set({ failover_group_id: v })} options={[{ value: 0, label: '无 (#0)' }, ...outOpts(d.id)]} />
                 </Field>
               </>
@@ -246,7 +258,7 @@ export default function AdminDeviceGroups() {
                 <Select style={{ width: 270, textAlign: 'left' }} value={d.hide_in_status} onChange={(v) => set({ hide_in_status: v })} options={hideOpts} />
               </Field>
             )}
-            <Field label="备注 (仅管理员可见)"><Input.TextArea rows={2} value={d.note} onChange={(e) => set({ note: e.target.value })} /></Field>
+            <Field label={d.owner ? "备注（个人出口所有者可见）" : "备注（仅管理员可见）"}><Input.TextArea rows={2} value={d.note} onChange={(e) => set({ note: e.target.value })} /></Field>
             {t === 'chain' && !d.showHops && <Button onClick={() => set({ showHops: true })}>打开链式出口配置</Button>}
             {t === 'chain' && d.showHops && (
               <Card size="small" title="链式出口配置">

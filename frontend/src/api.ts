@@ -1,10 +1,35 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
-const TOKEN_KEY = 'panel_token'
+export const TOKEN_KEY = 'panel_token'
 
-export const getToken = () => localStorage.getItem(TOKEN_KEY)
-export const setToken = (t: string | null) =>
-  t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY)
+// 兼容旧版已保存的会话。新登录默认只在当前标签页保留。
+function storage(type: 'sessionStorage' | 'localStorage') {
+  try { return globalThis[type] } catch { return undefined }
+}
+function storedToken(type: 'sessionStorage' | 'localStorage') {
+  try { return storage(type)?.getItem(TOKEN_KEY) ?? null } catch { return null }
+}
+let memoryToken: string | null | undefined
+export const getToken = () => memoryToken === undefined
+  ? storedToken('sessionStorage') ?? storedToken('localStorage')
+  : memoryToken
+
+export function setToken(t: string | null, remember = false) {
+  memoryToken = t
+  try {
+    const current = storedToken('sessionStorage')
+    storage('sessionStorage')?.removeItem(TOKEN_KEY)
+    if (!current || t) storage('localStorage')?.removeItem(TOKEN_KEY)
+    if (t) {
+      const target = storage(remember ? 'localStorage' : 'sessionStorage')
+      if (!target) return
+      target.setItem(TOKEN_KEY, t)
+    }
+    memoryToken = undefined
+  } catch {
+    // 禁用浏览器存储时，只在当前页面内存中保留。
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number
@@ -15,8 +40,12 @@ export class ApiError extends Error {
 }
 
 // CSV 导出和 JSON 请求共用认证与错误处理，令牌不写入下载链接。
-export async function apiResponse(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+export async function apiResponse(method: string, path: string, body?: unknown, signal?: AbortSignal, revision?: string) {
   const headers: Record<string, string> = {}
+  if (method === 'POST' && /^(?:\/shop\/(?:buy|renew|redeem|recharge)|\/admin\/(?:orders\/manual|users\/\d+\/plan))$/.test(path)) {
+    headers['Idempotency-Key'] = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+  }
+  if (revision) headers['If-Match'] = revision
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -28,7 +57,7 @@ export async function apiResponse(method: string, path: string, body?: unknown, 
   })
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))
-    if (res.status === 401 && token) {
+    if (res.status === 401 && token && token === getToken()) {
       setToken(null)
       window.location.hash = '#/login'
       window.location.reload()
@@ -47,18 +76,48 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
 export function useKV<T>(key: string, init: T) {
   const [value, setValue] = useState<T>(init)
   const [loaded, setLoaded] = useState(false)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const revision = useRef('')
+  const writing = useRef(false)
   useEffect(() => {
-    api<T | null>('GET', `/admin/kv/${key}`)
-      .then((v) => v !== null && setValue(Array.isArray(init) ? v : { ...init, ...v }))
-      .catch(() => {})
-      .finally(() => setLoaded(true))
+    const ctrl = new AbortController()
+    revision.current = ''
+    setLoaded(false)
+    setError('')
+    apiResponse('GET', `/admin/kv/${key}`, undefined, ctrl.signal)
+      .then(async res => {
+        const v = await res.json()
+        if (ctrl.signal.aborted) return
+        if (v !== null && (typeof v !== 'object' || Array.isArray(init) !== Array.isArray(v))) throw new Error()
+        const tag = res.headers.get('ETag')
+        if (!tag) throw new Error()
+        revision.current = tag
+        setValue(v === null ? init : Array.isArray(init) ? v : { ...init, ...v })
+        setLoaded(true)
+      }).catch(() => { if (!ctrl.signal.aborted) setError('配置加载失败，已禁用保存，请刷新后重试') })
+    return () => ctrl.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])
-  const save = useCallback((v: T) => api('PUT', `/admin/kv/${key}`, v).then(() => setValue(v)), [key])
-  return { value, setValue, save, loaded }
+  const save = useCallback(async (v: T) => {
+    if (!revision.current) throw new Error('请先成功加载配置再保存')
+    if (writing.current) throw new Error('正在保存，请稍候')
+    writing.current = true
+    setSaving(true)
+    try {
+      const res = await apiResponse('PUT', key === 'push' ? '/admin/push' : `/admin/kv/${key}`, v, undefined, revision.current)
+      revision.current = res.headers.get('ETag') || ''
+      setValue(v)
+    } finally {
+      writing.current = false
+      setSaving(false)
+    }
+  }, [key])
+  return { value, setValue, save, loaded, error, saving }
 }
 
 export interface User {
+  profile_version?: string
   id: number
   username: string
   admin: boolean
@@ -76,6 +135,7 @@ export interface User {
   note: string
   auto_renew: boolean
   plan_id: number
+  tg_bound?: boolean
   tg_chat_id: number
   push_off: boolean
   inviter_id: number
@@ -119,6 +179,7 @@ export interface Group {
 
 // 管理员看到的完整设备组
 export interface AdminGroup {
+  group_version?: string
   id: number
   name: string
   type: GroupType
@@ -154,6 +215,7 @@ export interface NamedGroup {
 }
 
 export interface Rule {
+  updated_at?: string
   id: number
   user_id: number
   group_name?: string
@@ -224,6 +286,10 @@ export interface StatusNode {
   capacity_mbps?: number
   note: string
   online: boolean
+  uninstall_enabled?: boolean
+  restart_enabled?: boolean
+  upgrade_enabled?: boolean
+  hot_block?: string
   terminal: boolean
   last_seen: string
   service_name?: string
