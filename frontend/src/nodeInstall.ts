@@ -8,6 +8,7 @@ export interface InstallOptions {
   mirrors: string
   overseas: string
   checkPanel: boolean
+  allowUpgrade: boolean
   installProxy: boolean
   installProxyURL?: string
   communication: 'preserve' | 'prompt' | 'reuse' | 'clear' | 'preset'
@@ -20,7 +21,7 @@ export interface InstallOptions {
 
 export function installDefaults(site: Pick<Site, 'node_mirrors' | 'node_overseas'>): InstallOptions {
   return { route: 'auto', mirrors: site.node_mirrors || '', overseas: site.node_overseas || '',
-    checkPanel: false, installProxy: false, communication: 'preserve', ttl: '24h', update: false, service: 'nodeclient' }
+    checkPanel: false, allowUpgrade: true, installProxy: false, communication: 'preserve', ttl: '24h', update: false, service: 'nodeclient' }
 }
 
 export type Manifest = Record<string, string>
@@ -132,7 +133,8 @@ export function nodeQuickCommand(group: { type: string; token: string }, origin:
   if (!/^[a-f0-9]{64}$/.test(digest) || !group.token || /[\r\n\0]/.test(group.token + origin)) {
     throw new Error('对接信息无效，请刷新面板后重试')
   }
-  const args = (legacy ? '-panel' : '-u') + ' "$p"' + (group.type === 'out' ? ' -o' : '')
+  const args = (legacy ? '-panel' : '-u') + ' "$p"' + (group.type === 'out' ? ' -o' : '') +
+    (opt.allowUpgrade === false ? ' -enable-upgrade=false' : '')
   return `(set +x;[[ -z \${NO_DOWNLOAD:-} ]]||{ echo 请用离线部署;exit 1;};p=${quote(origin)};s=$(curl -q -fgSsL -m20 --proto-redir =https --max-filesize 1048576 "$p/download/join.sh")&&` +
     `[[ $(sha256sum <<<"$s") == ${digest}* ]]||{ echo 下载或校验失败，请重新复制;exit 1;};` +
     `bash <(printf '%s\\n' "$s") ${args} 3<<<${quote(group.token)})`
@@ -202,7 +204,7 @@ export function nodeInstallCommand(
   if (opt.communication === 'clear') lines.push('export NYA_PROXY=')
   if (!['0', '1h', '6h', '24h', '72h', '168h'].includes(opt.ttl)) throw new Error('请选择有效的恢复时长')
   const args = (group.type === 'out' ? '-o ' : '') + '-t ' + group.token + (legacy ? ' -panel ' : ' -u ') + origin +
-    (opt.ttl === '24h' ? '' : ' -recovery-ttl ' + opt.ttl)
+    (opt.ttl === '24h' ? '' : ' -recovery-ttl ' + opt.ttl) + (opt.allowUpgrade === false ? ' -enable-upgrade=false' : '')
   lines.push('bash ' + file + ' rel_nodeclient ' + (opt.update ? 'update' : quote(args)), ')')
   return lines.join('\n')
 }

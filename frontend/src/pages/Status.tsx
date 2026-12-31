@@ -1,31 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { useVisibleInterval } from './admin/useVisibleInterval'
-import { App as AntApp, Button, Checkbox, Input, InputNumber, Modal, Popconfirm, Tooltip, Typography } from 'antd'
+import { App as AntApp, Button, Checkbox, Grid, Input, InputNumber, Modal, Popconfirm, Popover, Tooltip, Typography } from 'antd'
 import {
-  ApiOutlined, ArrowUpOutlined, CheckCircleOutlined, ControlOutlined, DeleteOutlined, EditOutlined, CodeOutlined, DownloadOutlined, HomeOutlined, InfoCircleOutlined, MinusCircleOutlined, StopOutlined, UploadOutlined,
+  ApiOutlined, ArrowUpOutlined, ControlOutlined, DeleteOutlined, EditOutlined, CodeOutlined, HomeOutlined, InfoCircleOutlined, StopOutlined,
   AreaChartOutlined, BranchesOutlined, ClusterOutlined, LineChartOutlined, ToolOutlined, UserOutlined,
 } from '@ant-design/icons'
 import { api, NodeStatus, StatusGroup, StatusNode } from '../api'
 import { useAuth } from '../App'
-import { copyText, errMsg, fmtBytes, fmtDuration, fmtRate } from '../util'
+import { copyText, errMsg, fmtBytes, fmtDuration } from '../util'
 import TerminalModal from '../components/TerminalModal'
+import { ProbeGroupHeading, ProbeMeter, ProbeRate, ProbeState, network } from '../components/ProbeMetrics'
 import { historyLink } from './admin/historyMetrics'
 
 const purple = 'var(--probe-accent)'
-const chip = { background: 'var(--probe-chip)', borderRadius: 8, padding: '8px 22px', fontWeight: 500 as const }
 
-function Bar({ pct, color }: { pct: number; color: string }) {
-  const p = Math.max(0, Math.min(100, pct))
-  return (
-    <div className="probe-meter">
-      <div style={{ width: `${p}%`, height: '100%', background: color }} />
-      <span>{p.toFixed(1)}%</span>
-    </div>
-  )
+function ProbeActions({ compact, name, children }: { compact: boolean; name: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  if (!compact) return <div className="probe-actions">{children}</div>
+  return <Popover trigger="click" placement="left" open={open} onOpenChange={setOpen}
+    content={<div className="probe-actions probe-actions-menu" onClick={() => setOpen(false)}>{children}</div>}>
+    <Button size="small" aria-label={'节点操作 · ' + name}>操作</Button>
+  </Popover>
 }
-const pct = (used: number, total: number) => (total ? (used / total) * 100 : 0)
 
 export default function Status() {
+  const compact = Grid.useBreakpoint().sm === false
   const { user, site } = useAuth()
   const { message, modal } = AntApp.useApp()
   const [groups, setGroups] = useState<StatusGroup[]>([])
@@ -159,26 +158,18 @@ export default function Status() {
           </span>
         )}
       </div>
-      <div style={{ maxWidth: 1180, margin: '0 auto', padding: '0 16px 40px' }}>
+      <div style={{ maxWidth: 1280, margin: '0 auto', padding: '0 16px 40px' }}>
         {!groups.length && <p style={{ textAlign: 'center', marginTop: 80, color: '#79747e' }}>暂无在线或可见的节点</p>}
         {groups.map((g) => {
           const detail = admin ? g.nodes.find((n) => n.id === detailId) : undefined
-          const on = g.nodes.filter((n) => n.status && n.status.available?.network !== false)
-          const tx = on.reduce((s, n) => s + n.status!.net_tx, 0)
-          const rx = on.reduce((s, n) => s + n.status!.net_rx, 0)
           return (
-            <div key={g.id} style={{ marginBottom: 28 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 16px', alignItems: 'center', margin: '12px 0' }}>
-                <span style={{ border: `1px solid ${purple}`, color: purple, borderRadius: 20, padding: '8px 24px', fontWeight: 500 }}>{g.name} | ID: {g.id}</span>
-                <span style={chip}>
-                  <UploadOutlined /> {on.length ? fmtRate(tx) : '—'} <DownloadOutlined style={{ marginLeft: 36 }} /> {on.length ? fmtRate(rx) : '—'}
-                </span>
-              </div>
-              <div style={{ overflowX: 'auto' }}>
+            <div className="probe-group" key={g.id}>
+              <ProbeGroupHeading group={g} showId />
+              <div className="probe-scroll" style={{ overflowX: 'auto' }}>
                 <table className="probe-table">
                   <thead>
                     <tr>
-                      {['状态', '名称', admin ? '出口 IP' : '', admin ? '面板同步' : '', '速率', '开机时长', '流量', 'CPU', 'RAM', '存储'].filter(Boolean).map((h) => (
+                      {['状态', '名称', '速率', admin ? '出口 IP' : '', admin ? '面板同步' : '', '开机时长', '流量', 'CPU', 'RAM', '存储'].filter(Boolean).map((h) => (
                         <th key={h} style={th}>{h}</th>
                       ))}
                       {admin && <th className="probe-action-cell" style={th}>操作</th>}
@@ -186,42 +177,43 @@ export default function Status() {
                   </thead>
                   <tbody>
                     {g.nodes.map((n) => {
-                      const s: NodeStatus | null = n.status
+                      const s: NodeStatus | null = n.online ? n.status : null
+                      const net = network(n)
                       return (
                         <tr key={n.id}>
                           <td style={td}>
                             <Tooltip title={`${n.online ? '在线' : '离线'}，节点端版本 ${n.version}`}>
-                              <span style={{ display: 'inline-grid', placeItems: 'center', width: 36, height: 30, borderRadius: 4, background: n.online ? '#4caf50' : '#9e9e9e', color: '#1b3a1d', fontSize: 16 }}>
-                                {n.online ? <CheckCircleOutlined /> : <MinusCircleOutlined />}
-                              </span>
+                              <span tabIndex={0}><ProbeState online={n.online} /></span>
                             </Tooltip>
                           </td>
                           <td style={td}>
-                            <span className="probe-node-name" tabIndex={0} title={n.name}>{n.name}</span>
+                            <span className="probe-node-name" tabIndex={0} title={n.name}>{n.name || '#' + n.id}</span>
                             {admin && n.note && <div className="probe-node-note">{n.note}</div>}
+                          </td>
+                          <td style={td}>
+                            <Tooltip title={<>TCP 连接 <b>{n.online ? n.conns_tcp : '—'}</b><br />UDP 会话 <b>{n.online ? n.conns_udp : '—'}</b></>}>
+                              <span className="probe-node-rates" tabIndex={0}>
+                                {net ? <><ProbeRate up value={net.net_tx} /><ProbeRate up={false} value={net.net_rx} /></> : '—'}
+                              </span>
+                            </Tooltip>
+                            {admin && g.type === 'out' && <div className="probe-node-note">容量 {n.capacity_mbps ? n.capacity_mbps + ' Mbps' : '未标定'}</div>}
                           </td>
                           {admin && <td style={td}>{n.ip}{n.ip6 && <><br />{n.ip6}</>}</td>}
                           {admin && <td style={td}>
                             <Tooltip title="上一次完整同步的耗时，包含代理和面板处理。转发延迟可在「线路健康」中查看。">
-                              <span>{n.online && typeof s?.panel_sync_ms === 'number' && s.panel_sync_ms > 0
+                              <span className="probe-sync">{n.online && typeof s?.panel_sync_ms === 'number' && s.panel_sync_ms > 0
                                 ? (s.panel_sync_ms < 0.1 ? '<0.1' : s.panel_sync_ms.toFixed(1)) + ' ms' : '—'}</span>
                             </Tooltip>
                           </td>}
-                          <td style={td}>
-                            <Tooltip title={<>TCP 连接: {n.conns_tcp}<br />UDP 会话: {n.conns_udp}</>}>
-                              <span style={{ display: 'inline-block', cursor: 'default' }}>{s && s.available?.network !== false ? <>{fmtRate(s.net_tx)}↑<br />{fmtRate(s.net_rx)}↓</> : '—'}</span>
-                            </Tooltip>
-                            {admin && g.type === 'out' && <div className="probe-node-note">容量 {n.capacity_mbps ? n.capacity_mbps + ' Mbps' : '未标定'}</div>}
-                          </td>
-                          <td style={td}>{s ? fmtDuration(s.uptime) : '-'}</td>
-                          <td style={td}>{s && s.available?.network !== false && s.net_tx_total != null && s.net_rx_total != null
-                            ? <>{fmtBytes(s.net_tx_total)}↑<br />{fmtBytes(s.net_rx_total)}↓</> : '—'}</td>
-                          <td style={td}>{s && s.available?.cpu !== false ? <Bar pct={s.cpu} color="#e91e63" /> : '—'}</td>
-                          <td style={td}>{s && s.available?.memory !== false && s.mem_total > 0 ? <Bar pct={pct(s.mem_used, s.mem_total)} color={purple} /> : '—'}</td>
-                          <td style={td}>{s && s.disk_total > 0 ? <Bar pct={pct(s.disk_used, s.disk_total)} color={purple} /> : '—'}</td>
+                          <td style={td} className="probe-uptime">{s ? fmtDuration(s.uptime) : '—'}</td>
+                          <td style={td}>{net && net.net_tx_total != null && net.net_rx_total != null
+                            ? <>↑ {fmtBytes(net.net_tx_total)}<br />↓ {fmtBytes(net.net_rx_total)}</> : '—'}</td>
+                          <td style={td}><ProbeMeter label="CPU" used={s?.available?.cpu === false ? undefined : s?.cpu} total={100} /></td>
+                          <td style={td}><ProbeMeter label="RAM" used={s?.available?.memory === false ? undefined : s?.mem_used} total={s?.mem_total} /></td>
+                          <td style={td}><ProbeMeter label="存储" used={s?.disk_used} total={s?.disk_total} /></td>
                           {admin && (
                             <td className="probe-action-cell" style={{ ...td, padding: '6px 8px' }}>
-                              <div className="probe-actions">
+                              <ProbeActions compact={compact} name={n.name || '#' + n.id}>
                                 <Tooltip title="节点管理">
                                   <Button className="probe-icon-button" size="small" aria-label={'节点管理 · ' + n.name}
                                     href={'#/admin/services?node_id=' + n.id} icon={<ToolOutlined />} />
@@ -261,7 +253,7 @@ export default function Status() {
                                 {!n.online && !n.uninstalling && (
                                   <Button className="probe-delete-button" size="small" danger icon={<DeleteOutlined />} onClick={() => confirmDelete(n)}>删除</Button>
                                 )}
-                              </div>
+                              </ProbeActions>
                               {n.uninstall_error && (
                                 <Tooltip title={n.uninstall_error}>
                                   <div className="probe-uninstall-error" tabIndex={0}>卸载未确认</div>
@@ -281,7 +273,7 @@ export default function Status() {
                     <b>节点远程管理</b>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px', margin: '8px 0' }}>
                       {([['远程重启', detail.restart_enabled], ['滚动升级', detail.upgrade_enabled], ['在线终端', detail.terminal], ['远程卸载', detail.uninstall_enabled]] as const)
-                        .map(([name, allowed]) => <span key={name}>{name}　{!detail.online ? '离线' : allowed ? '已授权' : '未授权或不可用'}</span>)}
+                        .map(([name, allowed]) => <span key={name}>{name}　<strong className={detail.online && allowed ? 'probe-authorized' : ''}>{!detail.online ? '离线' : allowed ? '已授权' : '未授权或不可用'}</strong></span>)}
                     </div>
                     <p>{detail.online && detail.upgrade_enabled ? detail.hot_block || '可发起升级预检，是否支持热交接以节点最新检查为准。' : '需要节点在线、拥有本机授权并使用可信通信地址。'}</p>
                     在节点服务器上运行 <code>fwd</code>，选择该服务的「配置与高级操作」，分别允许或禁止上述功能。旧节点未上报的能力视为不可用。

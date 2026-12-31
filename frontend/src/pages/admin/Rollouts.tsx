@@ -34,8 +34,9 @@ function Guidance({ action }: { action: Action }) {
     <details>
       <summary>升级条件与回滚范围</summary>
       仅可升级至面板提供的更高版本。升级包来自面板内置程序或管理员指定的 <code>-dist</code> 目录。
-      未上报回滚能力的旧节点需先手动升级一次。在节点运行 <code>fwd</code>，选择本机设置（8）→ 滚动升级（5）。
-      也可以启动时添加 <code>-enable-upgrade</code>，仅支持已验证的 HTTPS 或直连本机面板。
+      自 v1.0.3 起，安装器为新节点默认开启滚动升级。升级已有服务会保留原授权，未上报回滚能力的旧节点需先手动升级一次。
+      在节点运行 <code>fwd</code>，选择配置与高级操作（8）→ 滚动升级（5）可修改授权。
+      手动启动可添加 <code>-enable-upgrade</code>。仅支持已验证的 HTTPS 或直连本机面板。
       <code>DISABLE_EXECUTE=1</code> 和 <code>LOCAL_DEMO=1</code> 均禁止升级。
       接管时，旧进程在验证期间继续提供服务。新版接收新连接，旧连接结束后旧进程退出。
       活跃 UDP、纯 UDP 监听、反向隧道、原生 DTLS 出口、有限速或连接数、IP 数限制的入口以及旧节点均走空闲升级。

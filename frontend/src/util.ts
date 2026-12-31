@@ -13,7 +13,7 @@ export function fmtBytes(n: number): string {
 export const fmtGiB = (n: number) => `${(n / GIB).toFixed(2)} GiB`
 export const fmtTraffic = (used: number, limit: number) => `${fmtGiB(used)} / ${limit ? fmtGiB(limit) : '不限'}`
 export const fmtSpeed = (bytesPerSec: number) => `${+(bytesPerSec / MBPS).toFixed(2)} Mbps`
-export const fmtRate = (bytesPerSec: number) => `${((bytesPerSec * 8) / 1e6).toFixed(2)}Mbps`
+export const fmtRate = (bytesPerSec: number, unit = 'Mbps') => (bytesPerSec / MBPS).toFixed(2) + unit
 
 export function fmtTime(t: string | null | undefined): string {
   if (!t) return '长期有效'
@@ -77,6 +77,7 @@ export function nodeYAML(group: { type: string; token: string }, origin = window
     `base-url: ${JSON.stringify(origin)}`,
     `token: ${JSON.stringify(group.token)}`,
     `is-outbound: ${group.type === 'out'}`,
+    'enable-upgrade: true',
     'enable-terminal: false',
   ].join('\n') + '\n'
 }

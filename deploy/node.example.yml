@@ -2,3 +2,5 @@
 base-url: "https://panel.example.com"
 token: "REPLACE_WITH_GROUP_TOKEN"
 is-outbound: false
+# Set to false to prevent the panel from upgrading this node.
+enable-upgrade: true

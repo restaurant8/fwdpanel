@@ -123,6 +123,9 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
           </Form.Item>}
         </Col>
       </Row>
+      {!opts.update && <Form.Item label="允许面板滚动升级" extra="新装节点默认允许管理员分批更新节点程序。仅支持可信 HTTPS 或直连本机面板。">
+        <Switch aria-label="允许面板滚动升级" checked={opts.allowUpgrade} onChange={allowUpgrade => change({ allowUpgrade })} />
+      </Form.Item>}
       {offline ? <>
         <Form.Item label="Linux 节点架构" extra="先把所选安装包上传到服务器，在安装包所在目录执行命令。">
           <Select value={opts.arch} onChange={arch => change({ arch })} options={nodeArchs.map(a => ({ label: a.replace('linux_', ''), value: a }))} />
@@ -172,9 +175,9 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
       <Space direction="vertical" style={{ width: '100%' }}>
         {opts.communication === 'prompt' && <Typography.Text type="secondary">运行命令时在节点终端隐藏输入通信代理链接。</Typography.Text>}
         {opts.communication === 'clear' && <Alert type="warning" showIcon message="执行此命令会清除节点通信代理。此操作仅限本次命令。" />}
-        {opts.update && <Alert type="info" showIcon message="升级保留原服务的面板、组密钥和启动参数。通信代理按上方选项处理。" />}
+        {opts.update && <Alert type="info" showIcon message="升级保留原服务的面板、组密钥、启动参数和滚动升级授权。通信代理按上方选项处理。" />}
         <Typography.Text type="secondary">
-          新安装默认关闭终端和远程卸载。使用新版安装器对接后，在节点服务器输入 <Typography.Text code>fwd</Typography.Text>，选择对应服务和「通信代理」即可修改。保存并重启会中断该节点现有连接。
+          新安装默认关闭远程重启、在线终端和远程卸载。使用新版安装器对接后，在节点服务器输入 <Typography.Text code>fwd</Typography.Text>，选择对应服务和「通信代理」即可修改。保存并重启会中断该节点现有连接。
         </Typography.Text>
         {memory.error && <Alert type="error" showIcon message={memory.error} action={<Button size="small" onClick={() => setMemory({})}>仅用本次设置</Button>} />}
         {includesCredentials(opts) && <Alert type="warning" showIcon message="命令包含可还原的代理凭据。请保护剪贴板和终端历史，勿分享命令。" />}
@@ -246,9 +249,9 @@ export function NodeSetup({ group, personal = false }: Props) {
       </Dropdown>
       {view && (
         <Modal title={titles[view] + ' · ' + label} open onCancel={() => setView(undefined)} footer={null} width={620} style={{ top: 24 }}>
-          {remoteHTTPPanel(origin) && <Alert showIcon type="warning" message="远程 HTTP 会明文发送密钥，不支持可信的失联恢复。请先为面板启用 HTTPS。" />}
+          {remoteHTTPPanel(origin) && <Alert showIcon type="warning" message="远程 HTTP 会明文发送密钥，不支持滚动升级和可信的失联恢复。请先为面板启用 HTTPS。" />}
           {view === 'config' ? <>
-            <p>将 config.yml 保存在节点工作目录，直接运行 ./nodeclient。请妥善保管组密钥。此配置关闭在线终端。</p>
+            <p>将 config.yml 保存在节点工作目录，直接运行 ./nodeclient。请妥善保管组密钥。此配置允许面板滚动升级，设为 <Typography.Text code>enable-upgrade: false</Typography.Text> 可关闭。在线终端、远程重启和远程卸载默认关闭。</p>
             <ConfigBlock title="config.yml" text={nodeYAML(group, origin)} />
             <ConfigBlock title="已保存的设备组高级配置（面板自动下发）" text={groupJSON(group.config)} />
           </> : <InstallPanel key={store.key + view} store={store} group={group} personal={personal} offline={view === 'offline'} />}

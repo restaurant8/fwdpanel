@@ -11,7 +11,8 @@
 # CHECK_PANEL=1 在全新在线安装前验证面板连通性。离线部署及已有服务跳过。
 # NODE_SHA256 可固定裸程序 SHA256。也可按架构设置 NODE_SHA256_LINUX_AMD64、_AMD64V3、_ARM64。
 # 离线升级：NO_DOWNLOAD=1 S=nodeclient bash nodeclient_pkg/install.sh rel_nodeclient update
-# 显式传递 -enable-restart 允许面板重启节点进程，-enable-upgrade 允许滚动升级。两项独立且默认关闭。
+# 新服务默认允许面板滚动升级，传 -enable-upgrade=false 可关闭。升级已有服务保留原授权。
+# 远程重启独立授权，默认关闭，传 -enable-restart 可开启。
 # 在线终端和远程卸载独立授权。所有安装方式默认关闭，需明确指定 TERMINAL=1 或 -enable-uninstall。
 # OPT=1 和 TOOLS=1 分别启用网络优化、工具安装。
 set +x
@@ -216,9 +217,11 @@ parse_args() {
   TOKEN=""
   ROLE=入口
   TERMINAL_ARG=""
+  UPGRADE_EXPLICIT=0
   while [ "$#" -gt 0 ]; do
     case "${1#-}" in
       o | -o | is-outbound | -is-outbound | o=true | -o=true | is-outbound=true | -is-outbound=true) ROLE=出口 ;;
+      enable-upgrade | -enable-upgrade | enable-upgrade=* | -enable-upgrade=*) UPGRADE_EXPLICIT=1 ;;
       enable-terminal | -enable-terminal) TERMINAL_ARG=true ;;
       enable-terminal=* | -enable-terminal=*) TERMINAL_ARG="${1#*=}" ;;
       u | -u | panel | -panel | base-url | -base-url) PANEL="${2:-}"; shift ;;
@@ -353,9 +356,16 @@ elif [ "$GUIDED" = 1 ] && [ "$#" = 0 ]; then
   fi
   unset REPLY
 fi
+DEFAULT_UPGRADE=0
 if [ "$MODE" = install ]; then
   [[ $PANEL =~ ^https?://[^[:space:][:cntrl:]]+$ && $PANEL != *@* ]] || fail "请用 -u 或 -panel 指定完整面板地址"
   [[ -n $TOKEN && $TOKEN != -* ]] || fail "缺少 -t 或 -token 对接密钥"
+  # 仅为新服务设置默认值。重复运行安装器不能给旧节点补授远程权限。
+  if [[ ! -f $DIR/start.sh && $UPGRADE_EXPLICIT == 0 ]]; then
+    DEFAULT_UPGRADE=1
+    echo '新装节点默认允许面板滚动升级，管理员可替换节点程序。仅支持可信 HTTPS 或直连本机面板。'
+    echo '可在 fwd → 配置与高级操作（8）→ 滚动升级（5）中关闭。'
+  fi
   case "${TERMINAL:-}" in
     '') ;;
     1 | y | Y | yes | YES | true | TRUE) TERMINAL=1 ;;
@@ -693,9 +703,15 @@ if [ "$MODE" = install ]; then
     echo 'cd "$(dirname "$0")"'
     [ -z "${UUID:-}" ] || printf 'export UUID=%q\n' "$UUID"
     echo '[ ! -e ./env.sh ] || . ./env.sh || exit 1'
+    # 默认值与本机菜单共用一份配置，之后可直接替换或撤销。
+    if [ "$DEFAULT_UPGRADE" = 1 ]; then
+      echo 'fwd_menu_args=()'
+      echo 'fwd_menu_args+=( -enable-upgrade=true )'
+    fi
     printf 'exec ./nodeclient'
     printf ' %q' "$@"
     if [[ ${TERMINAL:-0} = 1 && -z $TERMINAL_ARG ]]; then printf ' -enable-terminal'; fi
+    if [ "$DEFAULT_UPGRADE" = 1 ]; then printf ' "${fwd_menu_args[@]}"'; fi
     echo
   } > "$STAGE/start.sh"
   chmod 700 "$STAGE/start.sh"
