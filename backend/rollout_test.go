@@ -107,7 +107,7 @@ func TestRolloutAPIAndReservation(t *testing.T) {
 	if request(t, u, handleCreateRollout, "POST", strings.Replace(string(body), r.Boot, randHex(16), 1)).Code != 409 {
 		t.Fatal("stale boot")
 	}
-	if request(t, u, handleCreateRollout, "POST", strings.Replace(string(body), nodeVersion, "1.0.0", 1)).Code != 409 {
+	if request(t, u, handleCreateRollout, "POST", strings.Replace(string(body), nodeVersion, nodeVersion+"-other", 1)).Code != 409 {
 		t.Fatal("target")
 	}
 	dup := req

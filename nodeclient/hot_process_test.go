@@ -33,7 +33,7 @@ func TestHotProcessContinuity(t *testing.T) {
 		t.Fatal(err)
 	}
 	const oldVersion = "0.24.0-dev"
-	const releaseVersion = "0.24.1-dev"
+	releaseVersion := version
 	build := func(name, v string) []byte {
 		path := filepath.Join(dir, name)
 		cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w -X main.version="+v, "-o", path, ".")

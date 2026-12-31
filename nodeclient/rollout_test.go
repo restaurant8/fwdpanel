@@ -18,7 +18,11 @@ import (
 )
 
 func testSpec() upgradeSpec {
-	return upgradeSpec{Version: "1.0.0", Arch: buildArch, SHA256: strings.Repeat("a", 64), Size: 1 << 20, VerifySec: 5}
+	var major int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(version, "v"), "%d.", &major); err != nil {
+		panic(err)
+	}
+	return upgradeSpec{Version: fmt.Sprintf("%d.0.0", major+1), Arch: buildArch, SHA256: strings.Repeat("a", 64), Size: 1 << 20, VerifySec: 5}
 }
 
 func TestUpgradeValidation(t *testing.T) {
