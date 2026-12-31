@@ -4,7 +4,7 @@ import { BugOutlined, CloudDownloadOutlined, CopyOutlined, SettingOutlined } fro
 import type { AdminGroup } from '../api'
 import { useAuth } from '../App'
 import { copyText, errMsg, groupJSON, nodeYAML, remoteHTTPPanel } from '../util'
-import { fetchManifest, installDefaults, nodeArchs, nodeInstallCommand, validateProxyLink, type InstallOptions, type Manifest } from '../nodeInstall'
+import { fetchManifest, installDefaults, nodeArchs, nodeInstallCommand, nodeQuickCommand, validateProxyLink, type InstallOptions, type Manifest } from '../nodeInstall'
 import { nodeProxyStore, withoutInstallProxy } from '../nodeProxyPrefs'
 
 function ConfigBlock({ title, text }: { title: string; text: string }) {
@@ -34,7 +34,8 @@ function useCopyCommand(origin: string) {
     try {
       await copyText(text)
       if (!opts.update && remoteHTTPPanel(origin)) message.warning('已复制旧版 HTTP 命令。对接密钥将明文传输，建议先为面板启用 HTTPS。')
-      else message.success('已复制，请在节点服务器以 root 在 Bash 中运行。用完请清理剪贴板。')
+      else message.success(opts.update ? '已复制升级命令，请在节点服务器以 root 在 Bash 中运行。' :
+        '已复制，请在节点服务器以 root 在 Bash 中运行。命令含组密钥，请勿分享，并清理剪贴板和终端历史。')
       if (sensitive) message.warning('命令包含可还原的代理凭据，请注意剪贴板和终端历史。')
     } catch {
       const show = () => { modal.info({ width: 650, title: '手动复制', content: <ConfigBlock title="安装命令" text={text} /> }) }
@@ -68,10 +69,14 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
     return () => controller.abort()
   }, [attempt])
   let text = ''
+  let quick = ''
   let error = failure
   if (sums) {
-    try { text = nodeInstallCommand(group, origin, remoteHTTPPanel(origin), !!personal, sums, opts) }
-    catch (e) { error = errMsg(e) }
+    try {
+      const legacy = remoteHTTPPanel(origin)
+      text = nodeInstallCommand(group, origin, legacy, !!personal, sums, opts)
+      quick = nodeQuickCommand(group, origin, legacy, sums, opts)
+    } catch (e) { error = errMsg(e) }
   }
   const archive = 'nodeclient_' + opts.arch + '.tar.gz'
   const remember = () => {
@@ -187,7 +192,11 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
         {error && <Alert type="error" message={error} action={failure ? <Button size="small" onClick={() => setAttempt(n => n + 1)}>重试</Button> : undefined} />}
       </Space>
       <Space wrap style={{ marginTop: 16 }}>
-        <Button type="primary" disabled={!text || !!memory.error} onClick={() => copy(text, opts)} icon={<CopyOutlined />}>复制{offline ? '离线' : '在线'}{opts.update ? '升级' : '安装'}命令</Button>
+        {quick && <Button type="primary" disabled={!!memory.error} onClick={() => copy(quick, opts)} icon={<CopyOutlined />}>复制一行安装命令</Button>}
+        <Button type={quick ? 'default' : 'primary'} disabled={!text || !!memory.error} onClick={() => copy(text, opts)} icon={<CopyOutlined />}>
+          {quick ? '复制完整命令' : '复制' + (offline ? '离线' : '在线') + (opts.update ? '升级' : '安装') + '命令'}
+        </Button>
+        {quick && <Typography.Text type="secondary">请在 Bash 中运行。缺少 curl、sha256sum 或系统证书时，请用完整命令自动补装。</Typography.Text>}
         {!sums && !error ? <Spin size="small" /> : <Typography.Text type="secondary">{opts.update ? '请以 root 在 Bash 中运行' : '命令包含组密钥，请妥善保管'}</Typography.Text>}
       </Space>
     </Form>
@@ -215,7 +224,9 @@ export function NodeSetup({ group, personal = false }: Props) {
       const memory = store.read()
       if (memory.error) { setView('online'); return }
       const opts = { ...installDefaults(site), ...memory.saved, route: 'panel' as const }
-      await copy(nodeInstallCommand(group, origin, remoteHTTPPanel(origin), personal, sums, opts), opts)
+      const legacy = remoteHTTPPanel(origin)
+      const quick = nodeQuickCommand(group, origin, legacy, sums, opts)
+      await copy(quick || nodeInstallCommand(group, origin, legacy, personal, sums, opts), opts)
     } catch (e) {
       if (!controller.signal.aborted) message.error(errMsg(e))
     }
@@ -223,7 +234,7 @@ export function NodeSetup({ group, personal = false }: Props) {
   const titles = { online: '在线部署', offline: '离线部署', config: '节点配置' }
   const items = [
     { key: 'group', label: label + (remembered ? ' · 已记住代理' : ''), disabled: true },
-    { key: 'command', icon: <CopyOutlined />, label: '复制安装命令（从当前面板下载）', onClick: copyCommand },
+    { key: 'command', icon: <CopyOutlined />, label: remembered ? '复制安装命令（含已记住的代理）' : '复制一行安装命令', onClick: copyCommand },
     { key: 'online', icon: <SettingOutlined />, label: '在线部署与代理设置', onClick: () => setView('online') },
     { key: 'offline', icon: <CloudDownloadOutlined />, label: '离线部署', onClick: () => setView('offline') },
     { key: 'config', icon: <BugOutlined />, label: '查看节点配置（调试用）', onClick: () => setView('config') },

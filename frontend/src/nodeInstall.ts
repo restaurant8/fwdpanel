@@ -120,6 +120,24 @@ function proxyAssignment(key: 'INSTALL_PROXY' | 'NYA_PROXY', link: string) {
   return 'printf -v ' + key + " '%b' " + quote(bytes.join(''))
 }
 
+// 直连面板的新装场景用一行命令。有代理或镜像时保留完整的下载与重试流程。
+// 先收齐并校验脚本，再将同一份内容交给 Bash。命令替换会移除末尾换行，<<< 补回一个换行。
+export function nodeQuickCommand(group: { type: string; token: string }, origin: string, legacy: boolean,
+  sums: Manifest, opt: InstallOptions) {
+  if (opt.arch || opt.update || opt.installProxy || opt.communication !== 'preserve' ||
+    opt.checkPanel || opt.ttl !== '24h' || opt.route === 'overseas' ||
+    (opt.route === 'auto' && (opt.mirrors.trim() || opt.overseas.trim()))) return ''
+  const digest = sums['join.sh']
+  if (!digest) return '' // 兼容旧版面板的安装包
+  if (!/^[a-f0-9]{64}$/.test(digest) || !group.token || /[\r\n\0]/.test(group.token + origin)) {
+    throw new Error('对接信息无效，请刷新面板后重试')
+  }
+  const args = (legacy ? '-panel' : '-u') + ' "$p"' + (group.type === 'out' ? ' -o' : '')
+  return `(set +x;[[ -z \${NO_DOWNLOAD:-} ]]||{ echo 请用离线部署;exit 1;};p=${quote(origin)};s=$(curl -q -fgSsL -m20 --proto-redir =https --max-filesize 1048576 "$p/download/join.sh")&&` +
+    `[[ $(sha256sum <<<"$s") == ${digest}* ]]||{ echo 下载或校验失败，请重新复制;exit 1;};` +
+    `bash <(printf '%s\\n' "$s") ${args} 3<<<${quote(group.token)})`
+}
+
 export function nodeInstallCommand(
   group: { type: string; token: string }, origin: string, legacy: boolean, personal: boolean,
   sums: Manifest, opt: InstallOptions,

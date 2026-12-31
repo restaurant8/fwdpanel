@@ -17,12 +17,16 @@ else
 fi
 LD="-s -w"
 
-write_checksums() {
+checksums() {
   if command -v sha256sum >/dev/null; then
-    sha256sum "$@" > SHA256SUMS
+    sha256sum "$@"
   else
-    shasum -a 256 "$@" > SHA256SUMS
+    shasum -a 256 "$@"
   fi
+}
+
+write_checksums() {
+  checksums "$@" > SHA256SUMS
 }
 
 echo "== 前端"
@@ -49,7 +53,34 @@ build_node() { # 名称 GOARCH GOAMD64
 build_node linux_amd64 amd64 v1
 build_node linux_amd64v3 amd64 v3
 build_node linux_arm64 arm64 ""
-(cd backend/nodedist && write_checksums install.sh nodeclient_linux_*)
+(
+  cd backend/nodedist
+  write_checksums install.sh nodeclient_linux_*
+  # 快捷对接只需固定这一份脚本的摘要。三种架构的程序摘要随脚本一起校验。
+  # 脚本公开下载，组密钥在节点上从独立描述符读取，不进入下载 URL 或 Bash 参数。
+  {
+    cat <<'JOIN'
+#!/bin/bash
+set +x
+set -e
+[[ -z ${NO_DOWNLOAD:-} ]] || { echo "已设置 NO_DOWNLOAD，请使用离线部署"; exit 1; }
+unset INSTALL_PROXY NYA_PROXY NODE_SHA256 PFX DOWNLOAD_MIRRORS OVERSEAS_HOST TOKEN
+IFS= read -r TOKEN <&3 || { echo "未读取到对接密钥，请重新复制命令"; exit 1; }
+exec 3<&-
+set -- "$@" -t "$TOKEN"
+unset TOKEN
+export TERMINAL=0 DOWNLOAD_ROUTE=panel DOWNLOAD_HOST="$2" CHECK_PANEL=0
+JOIN
+    awk '$2 ~ /^nodeclient_linux_(amd64|amd64v3|arm64)$/ {
+      sub(/^nodeclient_/, "", $2)
+      print "export NODE_SHA256_" toupper($2) "=" $1
+      n++
+    } END { if (n != 3) exit 1 }' SHA256SUMS
+    cat install.sh
+  } > join.sh
+  bash -n join.sh
+  checksums join.sh >> SHA256SUMS
+)
 
 echo "== 面板"
 mkdir -p bin release

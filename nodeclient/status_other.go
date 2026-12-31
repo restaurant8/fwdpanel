@@ -15,7 +15,7 @@ import (
 )
 
 // macOS 的计数器通过系统工具读取。没有所需工具或权限时显式标记缺测。
-func readCPUTimes() (busy, total uint64) { return }
+func (st *sysStatus) readCPUTimes() (busy, total uint64) { return }
 
 func statusCommand(path string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -134,27 +134,24 @@ func darwinMemory(output string, total uint64) (uint64, uint64) {
 	return pages * page, total
 }
 
-func readLoad() float64 {
-	f := strings.Fields(strings.Trim(sysctl("vm.loadavg"), "{} "))
-	if len(f) == 0 {
-		return 0
+func (s *sampler) readSystem(st *sysStatus) {
+	if s.at.IsZero() && runtime.GOOS == "darwin" {
+		s.platform = strings.TrimSpace("macOS " + sysctl("kern.osproductversion"))
+		s.cpuModel = sysctl("machdep.cpu.brand_string")
 	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return v
-}
-
-func readUptime() int64 {
+	st.Platform, st.CPUModel = s.platform, s.cpuModel
+	st.MemUsed, st.MemTotal = readMem()
+	st.parseLoads(strings.Trim(sysctl("vm.loadavg"), "{} "))
 	// kern.boottime 形如 "{ sec = 1700000000, usec = 0 } ..."
 	_, rest, ok := strings.Cut(sysctl("kern.boottime"), "sec = ")
 	if !ok {
-		return 0
+		return
 	}
 	num, _, _ := strings.Cut(rest, ",")
-	sec, _ := strconv.ParseInt(num, 10, 64)
-	if sec == 0 {
-		return 0
+	sec, err := strconv.ParseInt(num, 10, 64)
+	if now := time.Now().Unix(); err == nil && sec > 0 && sec <= now {
+		st.BootTime, st.Uptime = sec, now-sec
 	}
-	return time.Now().Unix() - sec
 }
 
 func readDisk() (used, total uint64) {

@@ -211,7 +211,14 @@ body.dark .probe-uninstall-error { color: #ff8d83; }
 .legacy-probe header .ant-btn{color:white;height:58px;padding:8px}
 .legacy-probe main{width:94%;max-width:1280px;margin:12px auto}
 .legacy-probe section{background:white;border:1px solid #8883;box-shadow:0 1px 3px #0002;margin-bottom:12px}
-.legacy-probe h3{padding:0 18px}
+.legacy-probe h3{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:0 18px}
+.legacy-probe-rates{font-size:14px;font-weight:500;font-variant-numeric:tabular-nums}
+.legacy-probe-metric{cursor:help}
+.legacy-probe-metric:focus-visible{outline:2px solid #7084ed;outline-offset:-3px}
+.legacy-probe-details{margin:0;padding:3px 4px;font-size:13px;line-height:1.65;font-variant-numeric:tabular-nums}
+.legacy-probe-details div{display:flex;justify-content:space-between;gap:14px}
+.legacy-probe-details dt{flex-shrink:0;color:#cfd8ff}
+.legacy-probe-details dd{margin:0;overflow-wrap:anywhere;text-align:right}
 .legacy-probe.night,.legacy-probe.night section,.legacy-probe.night .ant-table,.legacy-probe.night .ant-table-cell{color:#eee!important;background:#242424!important}
 .legacy-probe.night .ant-progress-text{color:white}
 @media(max-width:800px){.rules-card .rule-actions {display:none}}

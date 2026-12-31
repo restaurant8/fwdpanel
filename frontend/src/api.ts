@@ -14,6 +14,12 @@ export const getToken = () => memoryToken === undefined
   ? storedToken('sessionStorage') ?? storedToken('localStorage')
   : memoryToken
 
+// 带 noopener 的新标签页只能读取持久会话。临时登录在原页面打开探针。
+export function sharedLogin() {
+  const token = getToken()
+  return !!token && token === storedToken('localStorage')
+}
+
 export function setToken(t: string | null, remember = false) {
   memoryToken = t
   try {
@@ -258,9 +264,17 @@ export interface NodeStatus {
   panel_sync_ms?: number
   available?: { cpu: boolean; network: boolean; memory: boolean }
   os: string
+  platform?: string
   cpus: number
+  cpu_model?: string
   cpu: number
-  load: number
+  load?: number
+  load5?: number
+  load15?: number
+  process_count?: number
+  swap_used?: number
+  swap_total?: number
+  boot_time?: number
   mem_used: number
   mem_total: number
   disk_used: number
@@ -278,6 +292,7 @@ export interface StatusNode {
   name: string
   ip: string
   ip6: string
+  has_ipv6?: boolean
   version: string
   conns: number
   conns_tcp: number
@@ -292,6 +307,7 @@ export interface StatusNode {
   hot_block?: string
   terminal: boolean
   last_seen: string
+  last_sync?: string
   service_name?: string
   server_ip?: string
   uninstalling?: boolean

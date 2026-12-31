@@ -1,21 +1,92 @@
 package main
 
 import (
+	"bufio"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
-// 读取 /proc 采集探针数据。任何一项读不到就留 0。
+func (s *sampler) readSystem(st *sysStatus) {
+	if s.at.IsZero() {
+		s.platform = hostLabel("/etc/os-release", "=", "PRETTY_NAME")
+		s.cpuModel = hostLabel("/proc/cpuinfo", ":", "model name", "Hardware", "Processor")
+	}
+	st.Platform, st.CPUModel = s.platform, s.cpuModel
+	// /proc/loadavg 给出的是线程数。只低频枚举进程目录，不读各进程的状态或命令行。
+	if time.Since(s.processesAt) >= 30*time.Second {
+		s.processes = processCount()
+		s.processesAt = time.Now()
+	}
+	st.Processes = s.processes
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		st.parseLoads(string(b))
+	}
+	st.Uptime = readUptime()
+	st.readMemory()
+}
 
-func readCPUTimes() (busy, total uint64) {
+// 只采集指定的展示字段，不执行 os-release 中的内容，也不上报序列号等信息。
+func hostLabel(path, sep string, keys ...string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		key, value, ok := strings.Cut(scanner.Text(), sep)
+		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		if !ok || value == "" || len(value) > 160 {
+			continue
+		}
+		for _, wanted := range keys {
+			if strings.TrimSpace(key) == wanted {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+func processCount() int {
+	dir, err := os.Open("/proc")
+	if err != nil {
+		return 0
+	}
+	defer dir.Close()
+	count := 0
+	for {
+		names, err := dir.Readdirnames(256)
+		for _, name := range names {
+			if _, err := strconv.ParseUint(name, 10, 32); err == nil {
+				count++
+			}
+		}
+		if err == io.EOF {
+			return count
+		}
+		if err != nil {
+			return 0
+		}
+	}
+}
+
+func (st *sysStatus) readCPUTimes() (busy, total uint64) {
 	b, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return
 	}
-	line, _, _ := strings.Cut(string(b), "\n")
+	data := string(b)
+	if _, rest, ok := strings.Cut(data, "\nbtime "); ok {
+		stamp, _, _ := strings.Cut(rest, "\n")
+		st.BootTime, _ = strconv.ParseInt(stamp, 10, 64)
+	}
+	line, _, _ := strings.Cut(data, "\n")
 	f := strings.Fields(line)
 	if len(f) < 5 || f[0] != "cpu" {
 		return
@@ -31,39 +102,45 @@ func readCPUTimes() (busy, total uint64) {
 }
 
 func readMem() (used, total uint64) {
+	var st sysStatus
+	st.readMemory()
+	return st.MemUsed, st.MemTotal
+}
+
+func (st *sysStatus) readMemory() {
 	b, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
 		return
 	}
-	var avail uint64
-	for _, line := range strings.Split(string(b), "\n") {
+	var total, avail, swap, free uint64
+	var hasAvail, hasFree bool
+	for line := range strings.SplitSeq(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 {
 			continue
 		}
-		v, _ := strconv.ParseUint(f[1], 10, 64)
+		v, err := strconv.ParseUint(f[1], 10, 54)
+		if err != nil {
+			continue
+		}
 		switch f[0] {
 		case "MemTotal:":
 			total = v * 1024
 		case "MemAvailable:":
-			avail = v * 1024
+			avail, hasAvail = v*1024, true
+		case "SwapTotal:":
+			swap = v * 1024
+		case "SwapFree:":
+			free, hasFree = v*1024, true
 		}
 	}
-	if total == 0 || avail > total || !strings.Contains(string(b), "MemAvailable:") {
-		return 0, 0
+	if hasAvail && avail <= total {
+		st.MemUsed, st.MemTotal = total-avail, total
 	}
-	used = total - avail
-	return
-}
-
-func readLoad() float64 {
-	b, _ := os.ReadFile("/proc/loadavg")
-	f := strings.Fields(string(b))
-	if len(f) == 0 {
-		return 0
+	if hasFree && swap > 0 && free <= swap {
+		used := swap - free
+		st.SwapUsed, st.SwapTotal = &used, swap
 	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return v
 }
 
 func readUptime() int64 {

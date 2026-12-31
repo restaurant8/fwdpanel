@@ -7,7 +7,7 @@ import {
   SettingOutlined, ShoppingOutlined, SunFilled, TagOutlined, HistoryOutlined, BgColorsOutlined, ControlOutlined,
   UnorderedListOutlined, UserOutlined, DesktopOutlined, AimOutlined, NotificationOutlined, CloudServerOutlined, LineChartOutlined,
 } from '@ant-design/icons'
-import { api, getToken, TOKEN_KEY, setToken, Site, User } from './api'
+import { api, getToken, sharedLogin, TOKEN_KEY, setToken, Site, User } from './api'
 import Login from './pages/Login'
 import Home from './pages/Home'
 import UserInfo from './pages/UserInfo'
@@ -185,6 +185,7 @@ function Shell(props: BarProps & { onLogout: () => void }) {
   useEffect(() => setMenuOpen(false), [loc.pathname])
 
   const item = (key: string, icon: React.ReactNode, label: string) => ({ key, icon, label: <Link to={key}>{label}</Link> })
+  const openProbeInNewTab = sharedLogin()
   const items: any[] = [
     item('/', <HomeOutlined />, '主页'),
     item('/userinfo', <UserOutlined />, '个人中心'),
@@ -193,7 +194,12 @@ function Shell(props: BarProps & { onLogout: () => void }) {
     item('/shop', <ShoppingOutlined />, '商城'),
     item('/orders', <HistoryOutlined />, '我的订单'),
     ...(site.allow_looking_glass ? [item('/looking_glass', <AimOutlined />, 'LookingGlass')] : []),
-    ...['tz', 'tz2'].map((key, i) => ({ key, icon: <ApiOutlined />, label: <a href={`./${key}.html`} target="_blank" rel="noopener noreferrer">节点状态 ({i ? '新' : '旧'})</a> })),
+    ...['tz', 'tz2'].map((key, i) => {
+      const title = `节点状态 (${i ? '新' : '旧'})`
+      return openProbeInNewTab
+        ? { key, icon: <ApiOutlined />, label: <a href={`./${key}.html`} target="_blank" rel="noopener noreferrer">{title}</a> }
+        : item('/' + key, <ApiOutlined />, title)
+    }),
   ]
   if (user.admin)
     items.push({

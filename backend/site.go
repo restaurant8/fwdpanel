@@ -14,10 +14,10 @@ import (
 )
 
 // 用 var 而不是 const：测试在线升级时可以用 -ldflags "-X main.panelVersion=..." 构建一个"旧版本"
-var panelVersion = "1.0.1"
+var panelVersion = "1.0.2"
 
 // nodeVersion 是内嵌的节点端安装包的版本，升级计划只允许安装更高版本。
-var nodeVersion = "1.0.1"
+var nodeVersion = "1.0.2"
 
 // ---------- KV：站点设置、支付通道、套餐、兑换码、推送设置 ----------
 
@@ -238,6 +238,7 @@ type nodeRow struct {
 	Note             string          `json:"note"` // 管理员给这台机器写的备注
 	IP               string          `json:"ip"`
 	IP6              string          `json:"ip6"`
+	HasIPv6          bool            `json:"has_ipv6"`
 	Version          string          `json:"version"`
 	Conns            int             `json:"conns"`     // TCP 连接数 + UDP 会话数
 	ConnsTCP         int             `json:"conns_tcp"` // TCP 连接数
@@ -246,6 +247,7 @@ type nodeRow struct {
 	Online           bool            `json:"online"`
 	Terminal         bool            `json:"terminal"`
 	LastSeen         time.Time       `json:"last_seen"`
+	LastSync         *time.Time      `json:"last_sync,omitempty"`
 	Status           json.RawMessage `json:"status"`
 	ServiceName      string          `json:"service_name,omitempty"`
 	ServerIP         string          `json:"server_ip,omitempty"`
@@ -256,8 +258,12 @@ type nodeRow struct {
 func statusRow(n *Node, admin bool) nodeRow {
 	lv := getLive(n.ID)
 	nr := nodeRow{ID: n.ID, Name: n.Name, Note: n.Note, IP: n.host(), IP6: n.IP6, Version: n.Version, Conns: n.Conns, ConnsTCP: n.Conns - n.ConnsUDP, ConnsUDP: n.ConnsUDP, Weight: n.weight(),
-		Online: n.online(), LastSeen: n.LastSeen, Status: lv.Status,
+		Online: n.online(), LastSeen: n.LastSeen, HasIPv6: n.IP6 != "", Status: lv.Status,
 		Terminal: admin && lv.Terminal && nodeConnected(n.ID)}
+	// WebSocket 心跳会刷新 LastSeen，只有完整同步才更新探针。
+	if !lv.lastSync.IsZero() {
+		nr.LastSync = &lv.lastSync
+	}
 	if admin {
 		nr.CapacityMbps = n.CapacityMbps
 	}
@@ -276,12 +282,20 @@ func statusRow(n *Node, admin bool) nodeRow {
 		nr.Note = ""
 		var publicStats struct {
 			historyStats
-			CPUs    int     `json:"cpus"`
-			Load    float64 `json:"load"`
-			Uptime  int64   `json:"uptime"`
-			RXTotal uint64  `json:"net_rx_total"`
-			TXTotal uint64  `json:"net_tx_total"`
-			SyncMS  float64 `json:"panel_sync_ms,omitempty"`
+			Platform  string   `json:"platform,omitempty"`
+			CPUs      int      `json:"cpus"`
+			CPUModel  string   `json:"cpu_model,omitempty"`
+			Load      *float64 `json:"load,omitempty"`
+			Load5     *float64 `json:"load5,omitempty"`
+			Load15    *float64 `json:"load15,omitempty"`
+			Processes int      `json:"process_count,omitempty"`
+			SwapUsed  *uint64  `json:"swap_used,omitempty"`
+			SwapTotal uint64   `json:"swap_total,omitempty"`
+			BootTime  int64    `json:"boot_time,omitempty"`
+			Uptime    *int64   `json:"uptime,omitempty"`
+			RXTotal   *uint64  `json:"net_rx_total,omitempty"`
+			TXTotal   *uint64  `json:"net_tx_total,omitempty"`
+			SyncMS    float64  `json:"panel_sync_ms,omitempty"`
 		}
 		if len(nr.Status) > 0 && string(nr.Status) != "null" && json.Unmarshal(nr.Status, &publicStats) == nil {
 			nr.Status, _ = json.Marshal(publicStats)
