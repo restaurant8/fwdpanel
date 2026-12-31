@@ -517,7 +517,7 @@ panel_diagnose() {
     line ~ /certificate|acme|证书/ { cert++ }
     line ~ /database|数据库|sqlstate/ { db++ }
     END {
-      if (port) print "发现端口占用。检查其他网站或反向代理，必要时选 6 → 3 换端口。"
+      if (port) print "发现端口占用记录。请检查其他网站或反向代理，必要时改用空闲端口。"
       if (disk) print "检查磁盘可用空间和面板目录权限。"
       if (cert) print "有证书相关记录。检查域名解析和防火墙是否放行 80、443。"
       if (db) print "有数据库相关记录。检查连接、权限和可用空间，不要公开连接串。"
@@ -690,6 +690,7 @@ if [ "$#" = 1 ] && [[ $1 == -h || $1 == --help ]]; then
 fi
 if [ "$#" -gt 0 ]; then select_address "$@"; fi
 
+echo '[准备] 检查 Linux、root 权限、systemd 和安装路径...'
 fwd_check_host
 case "${BASH_SOURCE[0]}" in
   */*) SRC="${BASH_SOURCE[0]%/*}/" ;;
@@ -884,12 +885,40 @@ if [ -z "$ARGS" ] && [ -z "$KEEP_EXEC" ]; then select_address -port 8080; fi
 if [[ $ADVANCED = 0 && ! -f $UNIT ]] && fresh_install; then
   ARGS="-initial-profile=$PROFILE $ARGS"
 fi
+
+# 安装进度只用固定的步骤名称。不要输出命令行、下载地址、连接串或日志原文。
+install_step() {
+  step_number=$1
+  step_name=$2
+  printf '[%s/7] %s\n' "$step_number" "$step_name"
+}
+install_info() { printf '      %s\n' "$*"; }
+install_error() {
+  local rc=$1
+  [ "$rc" -ne 0 ] || return 0
+  printf '\n[%s失败] 第 %s/7 步「%s」未完成（退出码 %s）。\n' \
+    "$operation" "$step_number" "$step_name" "$rc" >&2
+  case "$step_number" in
+    3) echo '请检查安装包是否完整、架构是否正确，以及 /opt 所在磁盘的剩余空间。' >&2 ;;
+    4|5) echo '请检查安装目录和服务文件的权限、磁盘空间及原有配置。' >&2 ;;
+    6|7)
+      panel_diagnose >&2 || true
+      echo '在本机查看服务日志：journalctl -u fwdpanel.service -n 50 --no-pager。分享前请隐去凭据。' >&2 ;;
+  esac
+}
+operation=安装
+if [ -n "$KEEP_EXEC" ]; then operation=升级; fi
+started=$SECONDS
+printf '\n===== 开始%s面板 =====\n' "$operation"
+install_step 1 '检查安装依赖和处理器架构'
+trap 'install_error "$?"' EXIT
 fwd_install_deps panel "$ONLINE"
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=amd64 ;;
   aarch64 | arm64) ARCH=arm64 ;;
   *) fail "不支持的架构: $(uname -m)" ;;
 esac
+install_info "依赖检查通过，目标架构 linux_$ARCH。"
 
 manifest_digest() {
   awk -v target="$2" '
@@ -902,18 +931,59 @@ verify_digest() {
   digest="$(sha256sum < "$1")" || return 1
   [[ ${digest%% *} == "$(printf %s "$2" | tr A-F a-f)" ]]
 }
+# curl 的错误文本可能含有代理凭据。交互终端仅显示进度条中的百分比。
+download_progress() {
+  local line last=
+  while IFS= read -r -d $'\r' line || [[ -n $line ]]; do
+    line=${line%%$'\n'*}
+    if [[ $line =~ ^[[:blank:]#]*([0-9]{1,3}[.][0-9])%[[:blank:]]*$ ]]; then
+      last=${BASH_REMATCH[1]}
+      printf '\r      已下载 %s%%' "$last" >&2
+    fi
+  done
+  if [[ -n $last ]]; then printf '\n' >&2; fi
+}
 fetch_file() {
+  local code rc=0 reason
+  local options=(-q -fgL --proto '=https' --proto-redir '=https' --max-redirs 5
+    --connect-timeout 8 --max-time 240 --retry 2 --retry-delay 1 --retry-connrefused --retry-max-time 260
+    --max-filesize "$3" --write-out '%{http_code}')
   if [ -n "${INSTALL_PROXY:-}" ]; then
     local -x http_proxy="$INSTALL_PROXY" https_proxy="$INSTALL_PROXY" NO_PROXY= no_proxy=
   fi
-  curl -q -fgLs --proto '=https' --proto-redir '=https' --max-redirs 5 \
-    --connect-timeout 8 --max-time 240 --retry 2 --retry-delay 1 --retry-connrefused --retry-max-time 260 \
-    --max-filesize "$3" -o "$2" "$1" 2>/dev/null
+  if [[ -t 2 && $2 == *.tar.gz ]]; then
+    # 仅将 stderr 送入百分比过滤器，HTTP 状态码单独回传。保留 curl 的失败码。
+    code="$(
+      set -o pipefail
+      { LC_ALL=C curl "${options[@]}" --progress-bar -o "$2" "$1" 2>&1 >&3 | download_progress; } 3>&1
+    )" || rc=$?
+  else
+    code="$(curl "${options[@]}" -s -o "$2" "$1" 2>/dev/null)" || rc=$?
+  fi
+  [ "$rc" -ne 0 ] || return 0
+  case "$rc" in
+    5|6) reason='域名解析失败，请检查 DNS 或安装代理' ;;
+    7) reason='无法连接下载服务器或代理' ;;
+    22) reason='下载服务器返回错误' ;;
+    23) reason='写入失败，请检查磁盘空间和权限' ;;
+    28) reason='网络连接或下载超时' ;;
+    35|60) reason='TLS 连接或证书验证失败，请检查系统时间和 CA 证书' ;;
+    63) reason='文件超过下载大小限制' ;;
+    *) reason='下载失败，请检查网络或安装代理' ;;
+  esac
+  if [[ $code =~ ^[1-5][0-9][0-9]$ ]]; then reason="$reason，HTTP $code"; fi
+  printf '      %s（curl 退出码 %s）\n' "$reason" "$rc" >&2
+  return "$rc"
 }
 
+if [ "$ONLINE" = 1 ]; then
+  install_step 2 '下载并校验面板安装包'
+else
+  install_step 2 '读取并校验离线安装文件'
+fi
 mkdir -p /opt
 TMP="$(mktemp -d /opt/.fwdpanel.XXXXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'install_error "$?"; rm -rf "$TMP"' EXIT
 if [ "$ONLINE" = "1" ]; then
   REPO="${REPO:-restaurant8/fwdpanel}"
   PKG="fwdpanel_linux_$ARCH.tar.gz"
@@ -922,11 +992,14 @@ if [ "$ONLINE" = "1" ]; then
   else
     BASE="https://github.com/$REPO/releases/latest/download"
   fi
-  echo "正在下载 $PKG（${VERSION:-最新版本}）..."
   expected="${PANEL_PACKAGE_SHA256:-}"
   if [ -z "$expected" ]; then
-    fetch_file "$BASE/sha256sums.txt" "$TMP/sums" 65536 || fetch_file "$BASE/SHA256SUMS" "$TMP/sums" 65536 ||
-      fail "下载校验清单失败，请检查安装代理或提供 PANEL_PACKAGE_SHA256"
+    install_info '正在获取发布包 SHA256 校验清单...'
+    if ! fetch_file "$BASE/sha256sums.txt" "$TMP/sums" 65536; then
+      install_info '正在尝试备用校验清单 SHA256SUMS...'
+      fetch_file "$BASE/SHA256SUMS" "$TMP/sums" 65536 ||
+        fail "下载校验清单失败，请检查安装代理或提供 PANEL_PACKAGE_SHA256"
+    fi
     expected="$(manifest_digest "$TMP/sums" "$PKG")" || fail "校验清单中缺少该发布包，或存在重复项"
   fi
   [[ $expected =~ ^[[:xdigit:]]{64}$ ]] || fail "发布包 SHA256 格式无效"
@@ -934,18 +1007,29 @@ if [ "$ONLINE" = "1" ]; then
   IFS=, read -r -a sources <<< "${PANEL_MIRRORS:-}"
   sources+=("$BASE")
   [ "${#sources[@]}" -le 8 ] || fail "下载地址最多配置 8 个"
+  route=0
+  release_label=最新版本
+  if [[ ${VERSION:-} =~ ^v?[0-9]+[.][0-9]+[.][0-9]+(-dev)?$ ]]; then release_label=$VERSION; fi
   for base in "${sources[@]}"; do
     [[ $base =~ ^https://[^[:space:][:cntrl:]@?#\\]+$ ]] || fail "无效的面板发布目录地址"
-    if fetch_file "${base%/}/$PKG" "$TMP/$PKG" 536870912 && verify_digest "$TMP/$PKG" "$expected"; then
-      # 仅提取所需的普通程序字节，不使用压缩包提供的路径或脚本。
-      tar xOzf "$TMP/$PKG" fwdpanel/panel > "$TMP/panel" || fail "发布包无法解压"
-      break
+    route=$((route + 1))
+    install_info "线路 $route/${#sources[@]}，正在下载 $PKG（$release_label）..."
+    if fetch_file "${base%/}/$PKG" "$TMP/$PKG" 536870912; then
+      install_info '下载完成，正在校验安装包 SHA256...'
+      if verify_digest "$TMP/$PKG" "$expected"; then
+        install_info '安装包 SHA256 校验通过。'
+        install_step 3 '解压面板程序并核对 Linux 架构'
+        # 仅提取所需的普通程序字节，不使用压缩包提供的路径或脚本。
+        tar xOzf "$TMP/$PKG" fwdpanel/panel > "$TMP/panel" || fail "发布包无法解压"
+        break
+      fi
+      echo "      线路 $route 的文件 SHA256 不符，已拒绝使用。" >&2
     fi
-    echo "该线路下载失败或文件 SHA256 不符" >&2
   done
-  [ -s "$TMP/panel" ] || fail "未获取到已校验的面板程序"
+  [ -s "$TMP/panel" ] || fail "未获取到已校验的面板程序，请检查下载线路、发布包和校验清单"
 else
   [[ ! -L $SRC/panel ]] || fail "离线程序不能是符号链接"
+  install_info '正在复制本地面板程序并核对 SHA256...'
   cp "$SRC/panel" "$TMP/panel"
   if [ -f "$SRC/SHA256SUMS" ]; then
     verify_digest "$TMP/panel" "$(manifest_digest "$SRC/SHA256SUMS" panel)" || fail "离线面板 SHA256 校验失败"
@@ -957,6 +1041,10 @@ fi
 if [ -n "${PANEL_SHA256:-}" ]; then
   verify_digest "$TMP/panel" "$PANEL_SHA256" || fail "面板程序与固定 SHA256 不符"
 fi
+if [ "$ONLINE" = 0 ]; then
+  install_info '离线文件 SHA256 校验通过。'
+  install_step 3 '核对本地面板程序和 Linux 架构'
+fi
 
 [[ $(head -c 4 "$TMP/panel") == $'\177ELF' ]] || fail "安装文件不是 Linux 程序"
 MACHINE="$(od -An -tu2 -j18 -N2 "$TMP/panel" | tr -d '[:space:]')"
@@ -965,6 +1053,8 @@ case "$ARCH:$MACHINE" in
   *) fail "面板程序与本机架构不匹配" ;;
 esac
 chmod 700 "$TMP/panel"
+install_info "程序格式和 $ARCH 架构检查通过。"
+install_step 4 '准备数据目录、本机管理菜单和服务配置'
 # 生成独立的本机管理入口。兼容 bash <(curl ...) 启动。
 {
   echo '#!/bin/bash'
@@ -988,10 +1078,12 @@ if [ -n "$DB_DSN" ] || [ -n "$NEW_ADMIN_PASSWORD" ]; then
   fresh_install || fail "安装期间检测到已有程序、数据或配置，已取消"
 fi
 if [ -f "$UNIT" ] && [ -z "$KEEP_EXEC" ]; then
+  install_info '正在检查原服务配置并更新访问地址...'
   check_managed_unit
   cp -p "$UNIT" "$TMP/unit"
   rewrite_address "$ARGS" "$UNIT" > "$TMP/unit" || fail "原启动命令含有手动配置，拒绝自动修改"
 elif [ ! -f "$UNIT" ]; then
+  install_info "面板将使用 $DATABASE，正在生成服务配置..."
   WORK_DIR="$DIR"
   DB_ARGS="-db $DIR/data/panel.db"
   if [ -n "$DB_DSN" ]; then
@@ -1009,18 +1101,26 @@ elif [ ! -f "$UNIT" ]; then
   fi
   panel_unit "$DB_ARGS" "$ARGS" "$WORK_DIR" > "$TMP/unit"
   chmod 644 "$TMP/unit"
+else
+  install_info '保留原有数据库配置和服务启动参数。'
 fi
 mkdir -p "$DIR/data"
 chmod 700 "$DIR/data"
+install_info "数据目录已就绪  $DIR/data"
 CUSTOM_PASSWORD=0
 if [ -n "$NEW_ADMIN_PASSWORD" ]; then
   # 用已校验的面板初始化新库，仅将密码传给此次运行。不把凭据写进启动文件或命令行。
   fresh_install || fail "检测到已有安装，请沿用原有管理员账号"
+  install_info '正在初始化本地数据库和管理员账号...'
   (cd "$DIR" && MIGRATE=1 ADMIN=admin PANEL_ADMIN_PASSWORD="$NEW_ADMIN_PASSWORD" \
     "$TMP/panel" -db "$DIR/data/panel.db") || fail "初始化管理员失败，请检查数据目录"
   unset NEW_ADMIN_PASSWORD
   [ -s "$DIR/data/panel.db" ] || fail "管理员初始化未生成数据库，请检查数据目录"
   CUSTOM_PASSWORD=1
+fi
+install_step 5 '部署面板程序、管理菜单和服务文件'
+if [[ -f $DIR/panel || -f $UNIT ]]; then
+  install_info '正在临时备份原程序和服务配置，数据库不在备份范围内。'
 fi
 if [ -f "$DIR/panel" ]; then cp -p "$DIR/panel" "$TMP/old.panel"; fi
 if [ -f "$DIR/manage.sh" ]; then cp -p "$DIR/manage.sh" "$TMP/old.manage"; fi
@@ -1034,6 +1134,8 @@ restore_panel() {
   local rc=$? failed=0
   trap - EXIT INT TERM HUP
   set +e
+  install_error "$rc"
+  echo '[回滚] 正在恢复安装前的程序、服务配置和运行状态...' >&2
   systemctl stop fwdpanel 2>/dev/null
   if [ "$enabled" = 0 ]; then systemctl disable fwdpanel 2>/dev/null; fi
   if [ "$installed_db_config" = 1 ]; then rm -f "$DB_FILE" || failed=1; fi
@@ -1056,7 +1158,10 @@ restore_panel() {
   fi
   exit "$rc"
 }
-if [ -f "$UNIT" ]; then systemctl stop fwdpanel; fi
+if [ -f "$UNIT" ]; then
+  install_info '临时备份完成，正在停止原面板服务...'
+  systemctl stop fwdpanel || fail '无法停止原面板服务，未替换程序'
+fi
 trap restore_panel EXIT
 trap 'exit 130' INT TERM HUP
 if [ -f "$TMP/database.yml" ]; then
@@ -1067,12 +1172,20 @@ fi
 mv -f "$TMP/panel" "$DIR/panel"
 mv -f "$TMP/manage.sh" "$DIR/manage.sh"
 if [ -z "${KEEP_EXEC:-}" ]; then mv -f "$TMP/unit" "$UNIT"; fi
-systemctl daemon-reload
-systemctl enable --now fwdpanel
+install_info "面板程序和本机菜单已写入 $DIR。"
+install_step 6 '注册 systemd 服务并启动面板'
+install_info '正在重新加载 systemd 服务配置...'
+systemctl daemon-reload || fail 'systemd 重新加载服务配置失败'
+install_info '正在设置开机自启并启动 fwdpanel.service...'
+systemctl enable --now --quiet fwdpanel || fail '无法设置开机自启或启动面板服务'
+install_step 7 '检查面板启动状态'
+install_info '等待 2 秒后检查 fwdpanel.service 运行状态...'
 sleep 2
-systemctl is-active --quiet fwdpanel || { echo "启动失败，请查看日志: journalctl -u fwdpanel -n 50"; exit 1; }
+systemctl is-active --quiet fwdpanel || fail '面板启动失败，服务未处于运行状态'
+install_info 'fwdpanel.service 正在运行。'
 if [ -f "$DB_FILE" ] && [ -r /proc/net/tcp ] && [[ -n $PORT || -n $DOMAIN ]]; then
   # 连接外部数据库时进程虽已运行，初始化可能仍会失败。面板在连库、建表完成后才监听。
+  install_info "等待外部数据库初始化和端口 ${PORT:-443} 开始监听，最多 30 秒..."
   printf -v listen_hex '%04X' "${PORT:-443}"
   sockets=(/proc/net/tcp)
   if [ -r /proc/net/tcp6 ]; then sockets+=(/proc/net/tcp6); fi
@@ -1094,17 +1207,21 @@ if [ -f "$DB_FILE" ] && [ -r /proc/net/tcp ] && [[ -n $PORT || -n $DOMAIN ]]; th
   }
   for ((attempt=0; ; attempt++)); do
     systemctl is-active --quiet fwdpanel || fail "面板已退出，请检查数据库连接、权限和服务日志"
-    if panel_listening; then break; fi
+    if panel_listening; then
+      install_info "已检测到端口 ${PORT:-443} 正在监听。"
+      break
+    fi
     (( attempt < 30 )) || fail "面板监听超时，请检查数据库连接、权限和服务日志"
+    if (( attempt > 0 && attempt % 5 == 0 )); then
+      install_info "仍在等待端口监听，已等待 $attempt 秒。"
+    fi
     sleep 1
   done
 fi
 trap 'rm -rf "$TMP"' EXIT
 trap - INT TERM HUP
 
-echo
-if [ -n "${KEEP_EXEC:-}" ]; then echo "================ 升级完成 ================"
-else echo "================ 安装完成 ================"; fi
+printf '\n================ %s完成（用时 %s 秒）================\n' "$operation" "$((SECONDS - started))"
 show_address
 if [ "$CUSTOM_PASSWORD" = 1 ]; then
   echo "请使用管理员 admin 和刚设置的密码登录，密码未写入文件。"

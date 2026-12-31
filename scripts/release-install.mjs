@@ -28,11 +28,13 @@ case "$(uname -m)" in
 esac
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
+echo '[准备] 正在下载 ${version} 面板安装脚本...'
 (
   if [[ -n \${INSTALL_PROXY:-} ]]; then export http_proxy="$INSTALL_PROXY" https_proxy="$INSTALL_PROXY" NO_PROXY= no_proxy=; fi
   curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 90 --retry 2 --max-filesize 1048576 -o "$d/install.sh" 'https://github.com/${repo}/releases/download/${version}/install.sh' 2>/dev/null
-) || { echo "安装脚本下载失败，请检查网络或改用离线包"; exit 1; }
-(cd "$d" && echo '${digest('install.sh')}  install.sh' | sha256sum -c -) || { echo "安装脚本校验失败"; exit 1; }
+) || { echo "[准备失败] 安装脚本下载失败（curl 退出码 $?），请检查网络或改用离线包" >&2; exit 1; }
+(cd "$d" && echo '${digest('install.sh')}  install.sh' | sha256sum -c - >/dev/null) || { echo "[准备失败] 安装脚本 SHA256 校验失败，已停止安装" >&2; exit 1; }
+echo '[准备] 安装脚本 SHA256 校验通过。'
 export INSTALL_PROXY
 REPO='${repo}' VERSION='${version}' bash "$d/install.sh" "$@"
 )`)

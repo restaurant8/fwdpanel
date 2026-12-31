@@ -21,6 +21,7 @@ case "$(uname -m)" in
   *) fail "仅支持 AMD64 或 ARM64 主机" ;;
 esac
 file=fwdpanel_linux_$arch.tar.gz
+echo "[准备] 正在校验本地安装包 $file..."
 expected=
 while read -r sum name; do
   if [[ $name == "$file" ]]; then
@@ -31,9 +32,11 @@ done < "$base/release/SHA256SUMS"
 [[ -n $expected ]] || fail "本地校验清单中缺少 $file"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
-(cd "$base/release" && echo "$expected  $file" | sha256sum -c -) || fail "本地安装包损坏或缺失"
+(cd "$base/release" && echo "$expected  $file" | sha256sum -c - >/dev/null) || fail "本地安装包损坏或缺失"
+echo '[准备] 安装包 SHA256 校验通过，正在解压面板和安装脚本...'
 for name in install.sh panel SHA256SUMS; do
   tar -xOzf "$base/release/$file" "fwdpanel/$name" > "$tmp/$name" || fail "本地安装包解压失败"
 done
-(cd "$tmp" && sha256sum -c SHA256SUMS) || fail "本地程序或脚本校验失败"
+(cd "$tmp" && sha256sum -c SHA256SUMS >/dev/null) || fail "本地程序或脚本校验失败"
+echo '[准备] 本地程序和脚本校验通过。'
 NO_DOWNLOAD=1 bash "$tmp/install.sh" "$@"
