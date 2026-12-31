@@ -13,7 +13,7 @@ import (
 //	GET  /api/v1/open/nodes/:id           单个节点
 //	PUT  /api/v1/open/nodes/:id/weight    （管理员）设置出口权重 {"weight": 5}，0 恢复默认
 //	PUT  /api/v1/open/nodes/:id/note      （管理员）设置节点备注 {"note": "..."}
-//	POST /api/v1/open/nodes/:id/upgrade   （管理员）让节点升级到面板内置的版本
+//	POST /api/v1/open/nodes/:id/upgrade   （管理员）为获授权的单个节点创建升级计划（202）
 //
 // 鉴权：请求头 X-API-Key: <密钥>，或 Authorization: Bearer <密钥>。
 func openAuth(c *gin.Context) {

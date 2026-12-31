@@ -1,0 +1,14 @@
+# 每台面板分配唯一名称。两台均指向同一 PostgreSQL 可写集群。
+ha-id: panel-a
+database-path: "postgres://host=db1.example.com,db2.example.com,db3.example.com port=5432 dbname=fwdpanel user=fwdpanel sslmode=verify-full sslrootcert=/etc/fwdpanel/db-ca.pem passfile=/etc/fwdpanel/pgpass"
+max-open-connection: 32
+max-idle-connection: 6
+listen: ":8443"
+# 每台后端的证书都要覆盖以下域名。节点通信地址在站点设置中显式填写外部 HTTPS 地址。
+domain:
+  - admin.example.com
+  - nodes.example.com
+  - spare.example.net
+tls-cert: /etc/fwdpanel/fullchain.pem
+tls-key: /etc/fwdpanel/panel.key
+allow-register: false

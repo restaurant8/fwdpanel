@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { App as AntApp, Button, Card, Input, InputNumber, Radio, Space, Typography } from 'antd'
+import { App as AntApp, Button, Card, Empty, Input, InputNumber, Radio, Space, Typography } from 'antd'
+import { TagOutlined } from '@ant-design/icons'
 import { api, Plan, planTypeLabel } from '../api'
 import { useAuth } from '../App'
 import { errMsg } from '../util'
@@ -79,25 +80,26 @@ export default function Shop() {
     <>
       <Card title="我的钱包">
         <Typography.Title level={4}>钱包余额: {user.balance} 元</Typography.Title>
-        <Card title="钱包充值" style={{ marginTop: 24 }}>
-          <InputNumber addonBefore="充值金额" addonAfter="CNY" precision={2} min={0} value={amount} onChange={setAmount} style={{ width: 312 }} />
+        <Card title="钱包充值" style={{ marginTop: 27 }}>
+          <InputNumber addonBefore="充值金额" addonAfter="CNY" precision={2} min={0} value={amount} onChange={setAmount} style={{ width: 312, maxWidth: "100%" }} />
           <Typography.Title level={5}>最小充值金额: {shop.min_recharge} 元</Typography.Title>
-          <Card title="请选择支付通道" style={{ display: 'inline-block', minWidth: 162 }}>
+          {shop.channels.length === 0 ? <Empty style={{marginTop:8}} description="站点未配置任何支付方式！"/> : <Card title="请选择支付通道" style={{ display: 'inline-block', minWidth: 162 }}>
             <Radio.Group value={channel} onChange={(e) => setChannel(e.target.value)}>
               <Space direction="vertical">
                 {shop.channels.map((c) => (
                   <Radio key={c} value={c}>{c}</Radio>
                 ))}
-                {!shop.channels.length && <Typography.Text type="secondary">暂无可用通道</Typography.Text>}
+
               </Space>
             </Radio.Group>
             <div style={{ marginTop: 12 }}>
               <Button type="primary" loading={busy} onClick={recharge}>充 值</Button>
             </div>
-          </Card>
+          </Card>}
         </Card>
       </Card>
       <Card title="购买套餐">
+        {!shop.plans.length && <Empty style={{marginBlock: 48}} image={Empty.PRESENTED_IMAGE_SIMPLE}/>}
         <Space size={30} wrap align="start">
           {shop.plans.map((p) => (
             <Card key={p.id} title={p.name} style={{ minWidth: 186 }}>
@@ -108,13 +110,13 @@ export default function Shop() {
               <Button onClick={() => buy(p)}>点击购买 ({p.price} 元)</Button>
             </Card>
           ))}
-          {!shop.plans.length && <Typography.Text type="secondary">暂无套餐</Typography.Text>}
+
         </Space>
       </Card>
       <Card title="兑换套餐">
-        <div className="quote">如果您有兑换码，则可以免费或低价购买对应的套餐。</div>
-        <Space direction="vertical" style={{ width: '100%', maxWidth: 530 }}>
-          <Input value={code} onChange={(e) => setCode(e.target.value)} />
+        <div className="quote" style={{marginTop:14, marginBottom:28}}>如果您有兑换码，则可以免费或低价购买对应的套餐。</div>
+        <Space wrap size={14}>
+          <Input prefix={<TagOutlined/>} placeholder="兑换码" value={code} onPressEnter={redeem} onChange={(e) => setCode(e.target.value)} />
           <Button type="primary" onClick={redeem}>兑 换</Button>
         </Space>
       </Card>

@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
-import { App as AntApp, Button, Checkbox, Input, InputNumber, Modal, Popconfirm, Tooltip } from 'antd'
+import { App as AntApp, Button, Checkbox, Input, InputNumber, Modal, Popconfirm, Tooltip, Typography } from 'antd'
 import {
   ApiOutlined, ArrowUpOutlined, CheckCircleOutlined, ControlOutlined, DeleteOutlined, EditOutlined, CodeOutlined, DownloadOutlined, HomeOutlined, InfoCircleOutlined, MinusCircleOutlined, StopOutlined, UploadOutlined,
-  UserOutlined,
+  AreaChartOutlined, BranchesOutlined, ClusterOutlined, LineChartOutlined, ToolOutlined, UserOutlined,
 } from '@ant-design/icons'
 import { api, NodeStatus, StatusGroup, StatusNode } from '../api'
 import { useAuth } from '../App'
 import { errMsg, fmtBytes, fmtDuration, fmtRate } from '../util'
 import TerminalModal from '../components/TerminalModal'
+import { historyLink } from './admin/historyMetrics'
 
-const purple = '#65558f'
-const chip = { background: '#e8def8', borderRadius: 8, padding: '8px 22px', fontWeight: 500 as const }
+const purple = 'var(--probe-accent)'
+const chip = { background: 'var(--probe-chip)', borderRadius: 8, padding: '8px 22px', fontWeight: 500 as const }
 
 function Bar({ pct, color }: { pct: number; color: string }) {
   const p = Math.max(0, Math.min(100, pct))
@@ -29,9 +30,13 @@ export default function Status() {
   const [groups, setGroups] = useState<StatusGroup[]>([])
   const [asUser, setAsUser] = useState(false) // 切换视角：以普通用户的视角看（隐藏 IP 和操作）
   const [term, setTerm] = useState<StatusNode | null>(null)
-  const [detail, setDetail] = useState<StatusNode | null>(null)
+  const [detailId, setDetail] = useState<number | null>(null)
   const [weightOf, setWeightOf] = useState<StatusNode | null>(null) // 正在设置出口权重的节点
   const [weight, setWeight] = useState<number | null>(1)
+  const [capacityOf, setCapacityOf] = useState<StatusNode | null>(null)
+  const [capacity, setCapacity] = useState('0')
+  const [savingCapacity, setSavingCapacity] = useState(false)
+  const validCapacity = /^\d+$/.test(capacity) && Number(capacity) <= 1000000
   const [noteOf, setNoteOf] = useState<StatusNode | null>(null) // 正在编辑备注的节点
   const [note, setNote] = useState('')
   const [apiKey, setApiKey] = useState<string | null>(null) // null: 没有打开 API 弹窗；'': 没有启用
@@ -47,14 +52,25 @@ export default function Status() {
 
   const load = useCallback(() => api<StatusGroup[]>('GET', '/status').then(setGroups).catch(() => {}), [])
   useEffect(() => {
-    document.body.style.background = '#fef7ff'
     load()
     const t = setInterval(load, 3000)
-    return () => {
-      clearInterval(t)
-      document.body.style.background = ''
-    }
+    return () => clearInterval(t)
   }, [load])
+
+  const saveCapacity = async () => {
+    if (!capacityOf || !validCapacity || savingCapacity) return
+    setSavingCapacity(true)
+    try {
+      await api('PUT', `/admin/nodes/${capacityOf.id}/capacity`, { capacity_mbps: Number(capacity) })
+      message.success('出口容量已保存')
+      setCapacityOf(null)
+      await load()
+    } catch (e) {
+      message.error(errMsg(e))
+    } finally {
+      setSavingCapacity(false)
+    }
+  }
 
   const confirmDelete = (node: StatusNode) => {
     let all = false
@@ -109,17 +125,23 @@ export default function Status() {
     </Tooltip>
   )
   const th = { padding: '6px 10px', fontWeight: 700 as const, textAlign: 'center' as const, whiteSpace: 'nowrap' as const }
-  const td = { padding: '10px', textAlign: 'center' as const, whiteSpace: 'nowrap' as const, borderTop: '1px solid #49454f' }
+  const td = { padding: '10px', textAlign: 'center' as const, whiteSpace: 'nowrap' as const, borderTop: '1px solid var(--probe-line)' }
 
   return (
-    <div className="probe-page" style={{ minHeight: '100vh', color: '#1d1b20', fontSize: 14 }}>
-      <div style={{ display: 'flex', alignItems: 'center', padding: '10px 20px', fontWeight: 500 }}>
+    <div className="probe-page">
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px 20px', padding: '12px 20px', fontWeight: 500 }}>
         <a href="#/" style={{ color: 'inherit', flex: 1 }}><HomeOutlined style={{ fontSize: 18, marginRight: 10 }} />主页</a>
-        <span style={{ cursor: 'pointer', marginRight: 28 }} onClick={openApi}>
+        {admin && <a href="#/admin/services" style={{ color: 'inherit' }}><ToolOutlined style={{ fontSize: 18, marginRight: 10 }} />节点管理</a>}
+        {admin && <a href="#/admin/rollouts" style={{ color: 'inherit' }}><ClusterOutlined style={{ fontSize: 18, marginRight: 10 }} />批量管理</a>}
+        {admin && <a href="#/admin/routes" style={{ color: 'inherit' }}><LineChartOutlined style={{ fontSize: 18, marginRight: 10 }} />线路健康</a>}
+        {admin && <a href="#/admin/scheduling" style={{ color: 'inherit' }}><BranchesOutlined style={{ fontSize: 18, marginRight: 10 }} />全局智能调度</a>}
+        {admin && <a href="#/admin/operations" style={{ color: 'inherit' }}><ControlOutlined style={{ fontSize: 18, marginRight: 10 }} />智能运维</a>}
+        {admin && <a href="#/admin/history" style={{ color: 'inherit' }}><AreaChartOutlined style={{ fontSize: 18, marginRight: 10 }} />历史监控</a>}
+        <span style={{ cursor: 'pointer' }} onClick={openApi}>
           <ApiOutlined style={{ fontSize: 18, marginRight: 10 }} />API
         </span>
         {user.admin && (
-          <span style={{ cursor: 'pointer' }} onClick={() => setAsUser(!asUser)}>
+          <span style={{ cursor: 'pointer' }} onClick={() => { setDetail(null); setAsUser(!asUser) }}>
             <UserOutlined style={{ fontSize: 18, marginRight: 10 }} />切换视角（当前: {asUser ? '用户' : '管理员'}）
           </span>
         )}
@@ -127,7 +149,8 @@ export default function Status() {
       <div style={{ maxWidth: 1180, margin: '0 auto', padding: '0 16px 40px' }}>
         {!groups.length && <p style={{ textAlign: 'center', marginTop: 80, color: '#79747e' }}>暂无在线或可见的节点</p>}
         {groups.map((g) => {
-          const on = g.nodes.filter((n) => n.status)
+          const detail = admin ? g.nodes.find((n) => n.id === detailId) : undefined
+          const on = g.nodes.filter((n) => n.status && n.status.available?.network !== false)
           const tx = on.reduce((s, n) => s + n.status!.net_tx, 0)
           const rx = on.reduce((s, n) => s + n.status!.net_rx, 0)
           return (
@@ -135,14 +158,14 @@ export default function Status() {
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 16px', alignItems: 'center', margin: '12px 0' }}>
                 <span style={{ border: `1px solid ${purple}`, color: purple, borderRadius: 20, padding: '8px 24px', fontWeight: 500 }}>{g.name} | ID: {g.id}</span>
                 <span style={chip}>
-                  <UploadOutlined /> {fmtRate(tx)} <DownloadOutlined style={{ marginLeft: 36 }} /> {fmtRate(rx)}
+                  <UploadOutlined /> {on.length ? fmtRate(tx) : '—'} <DownloadOutlined style={{ marginLeft: 36 }} /> {on.length ? fmtRate(rx) : '—'}
                 </span>
               </div>
               <div style={{ overflowX: 'auto' }}>
                 <table className="probe-table">
                   <thead>
                     <tr>
-                      {['状态', '名称', admin ? '出口 IP' : '', '速率', '开机时长', '流量', 'CPU', 'RAM', '存储'].filter(Boolean).map((h) => (
+                      {['状态', '名称', admin ? '出口 IP' : '', admin ? '面板同步' : '', '速率', '开机时长', '流量', 'CPU', 'RAM', '存储'].filter(Boolean).map((h) => (
                         <th key={h} style={th}>{h}</th>
                       ))}
                       {admin && <th className="probe-action-cell" style={th}>操作</th>}
@@ -165,36 +188,58 @@ export default function Status() {
                             {n.note && <div className="probe-node-note">{n.note}</div>}
                           </td>
                           {admin && <td style={td}>{n.ip}{n.ip6 && <><br />{n.ip6}</>}</td>}
+                          {admin && <td style={td}>
+                            <Tooltip title="上一次完整同步的耗时，包含代理和面板处理。转发延迟可在「线路健康」中查看。">
+                              <span>{n.online && typeof s?.panel_sync_ms === 'number' && s.panel_sync_ms > 0
+                                ? (s.panel_sync_ms < 0.1 ? '<0.1' : s.panel_sync_ms.toFixed(1)) + ' ms' : '—'}</span>
+                            </Tooltip>
+                          </td>}
                           <td style={td}>
                             <Tooltip title={<>TCP 连接: {n.conns_tcp}<br />UDP 会话: {n.conns_udp}</>}>
-                              <span style={{ display: 'inline-block', cursor: 'default' }}>{s ? <>{fmtRate(s.net_tx)}↑<br />{fmtRate(s.net_rx)}↓</> : '-'}</span>
+                              <span style={{ display: 'inline-block', cursor: 'default' }}>{s && s.available?.network !== false ? <>{fmtRate(s.net_tx)}↑<br />{fmtRate(s.net_rx)}↓</> : '—'}</span>
                             </Tooltip>
+                            {admin && g.type === 'out' && <div className="probe-node-note">容量 {n.capacity_mbps ? n.capacity_mbps + ' Mbps' : '未标定'}</div>}
                           </td>
                           <td style={td}>{s ? fmtDuration(s.uptime) : '-'}</td>
-                          <td style={td}>{s ? <>{fmtBytes((s as any).net_tx_total ?? 0)}↑<br />{fmtBytes((s as any).net_rx_total ?? 0)}↓</> : '-'}</td>
-                          <td style={td}>{s ? <Bar pct={s.cpu} color="#e91e63" /> : '-'}</td>
-                          <td style={td}>{s ? <Bar pct={pct(s.mem_used, s.mem_total)} color={purple} /> : '-'}</td>
-                          <td style={td}>{s ? <Bar pct={pct(s.disk_used, s.disk_total)} color={purple} /> : '-'}</td>
+                          <td style={td}>{s && s.available?.network !== false && s.net_tx_total != null && s.net_rx_total != null
+                            ? <>{fmtBytes(s.net_tx_total)}↑<br />{fmtBytes(s.net_rx_total)}↓</> : '—'}</td>
+                          <td style={td}>{s && s.available?.cpu !== false ? <Bar pct={s.cpu} color="#e91e63" /> : '—'}</td>
+                          <td style={td}>{s && s.available?.memory !== false && s.mem_total > 0 ? <Bar pct={pct(s.mem_used, s.mem_total)} color={purple} /> : '—'}</td>
+                          <td style={td}>{s && s.disk_total > 0 ? <Bar pct={pct(s.disk_used, s.disk_total)} color={purple} /> : '—'}</td>
                           {admin && (
                             <td className="probe-action-cell" style={{ ...td, padding: '6px 8px' }}>
                               <div className="probe-actions">
+                                <Tooltip title="节点管理">
+                                  <Button className="probe-icon-button" size="small" aria-label={'节点管理 · ' + n.name}
+                                    href={'#/admin/services?node_id=' + n.id} icon={<ToolOutlined />} />
+                                </Tooltip>
+                                <Tooltip title="历史监控">
+                                  <Button className="probe-icon-button" size="small" aria-label={`历史监控 · ${n.name}`}
+                                    href={'#' + historyLink(n.id)} icon={<AreaChartOutlined />} />
+                                </Tooltip>
                                 {n.online && !n.uninstalling && site.node_version && n.version !== site.node_version &&
-                                  iconBtn(`升级到 ${site.node_version}（当前 ${n.version}）`, <ArrowUpOutlined style={{ color: '#e91e63' }} />, () =>
-                                    api('POST', `/admin/nodes/${n.id}/upgrade`).then(
-                                      () => message.success('已下发升级，节点会自动下载并重启'),
-                                      (e) => message.error(String(e.message || e)),
-                                    ),
-                                  )}
+                                  <Tooltip title={'检查滚动升级 · 当前 ' + (n.version || '版本未知')}>
+                                    <Button className="probe-icon-button" size="small" aria-label={'滚动升级 · ' + n.name}
+                                      href={'#/admin/rollouts?action=upgrade&node_id=' + n.id}
+                                      icon={<ArrowUpOutlined style={{ color: '#e91e63' }} />} />
+                                  </Tooltip>}
                                 {g.type === 'out' && iconBtn(`出口权重（当前 ${n.weight}）`, <ControlOutlined />, () => {
                                   setWeight(n.weight)
                                   setWeightOf(n)
                                 })}
+                                {g.type === 'out' && (
+                                  <Button size="small" className="probe-capacity-button" aria-label={`设置出口容量 · ${n.name}`}
+                                    onClick={() => {
+                                      setCapacity(String(n.capacity_mbps ?? 0))
+                                      setCapacityOf(n)
+                                    }}>容量</Button>
+                                )}
                                 {iconBtn('备注', <EditOutlined />, () => {
                                   setNote(n.note)
                                   setNoteOf(n)
                                 })}
                                 {n.terminal && iconBtn('在线终端', <CodeOutlined />, () => setTerm(n))}
-                                {iconBtn('详情', <InfoCircleOutlined />, () => setDetail(detail?.id === n.id ? null : n))}
+                                {iconBtn('详情', <InfoCircleOutlined />, () => setDetail(detailId === n.id ? null : n.id))}
                                 {(n.uninstalling || (n.online && n.service_name && n.server_ip)) && (
                                   <Tooltip title={n.uninstalling ? '卸载中，等待节点回报' : '卸载节点端'}>
                                     <Button className="probe-delete-button" size="small" danger icon={<StopOutlined />} loading={n.uninstalling} aria-label="卸载节点端" onClick={() => confirmUninstall(n)}>卸载</Button>
@@ -217,16 +262,36 @@ export default function Status() {
                   </tbody>
                 </table>
               </div>
-              {detail && g.nodes.some((n) => n.id === detail.id) && (
-                <pre style={{ background: '#f3edf7', borderRadius: 8, padding: 12, fontSize: 12 }}>
-                  {JSON.stringify({ name: detail.name, version: detail.version, conns: detail.conns, last_seen: detail.last_seen, ...(detail.status ?? {}) }, null, 2)}
-                </pre>
+              {detail && (
+                <div style={{ background: 'var(--probe-chip)', borderRadius: 8, padding: 12, marginTop: 8 }}>
+                  {detail.ports && (
+                    <div style={{ display: 'flex', gap: '6px 18px', flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
+                      <b>对外端口</b>
+                      {Object.entries(detail.ports).map(([type, port]) => (
+                        <span key={type}>{type === 'reverse' ? '反向' : type === 'direct' ? 'Direct' : type.toUpperCase()} <b style={{ color: purple }}>{port}</b></span>
+                      ))}
+                    </div>
+                  )}
+                  <pre style={{ margin: 0, fontSize: 12, overflowX: 'auto' }}>
+                    {JSON.stringify({ name: detail.name, version: detail.version, conns: detail.conns, last_seen: detail.last_seen, ...(detail.status ?? {}) }, null, 2)}
+                  </pre>
+                </div>
               )}
             </div>
           )
         })}
       </div>
       <TerminalModal node={term} onClose={() => setTerm(null)} />
+      <Modal title={`出口容量 · ${capacityOf?.name ?? ''}`} open={admin && !!capacityOf} okText="保存" cancelText="取消"
+        onCancel={() => setCapacityOf(null)} onOk={saveCapacity} confirmLoading={savingCapacity}
+        okButtonProps={{ disabled: !validCapacity }}>
+        <Input aria-label="出口容量（Mbps）" inputMode="numeric" addonAfter="Mbps" value={capacity}
+          status={validCapacity ? undefined : 'error'} disabled={savingCapacity}
+          onChange={(e) => setCapacity(e.target.value.trim())} onPressEnter={saveCapacity} />
+        <Typography.Paragraph type={validCapacity ? 'secondary' : 'danger'} style={{ margin: '10px 0 0' }}>
+          请填写 1 到 1,000,000 之间的整数。填 0 取消标定。标定值优先于全局调度的带宽估算，仅供调度参考，不会限制节点速率。
+        </Typography.Paragraph>
+      </Modal>
       <Modal
         title={`备注 - ${noteOf?.name ?? ''}`}
         open={!!noteOf}
@@ -279,7 +344,7 @@ curl -X PUT -H "X-API-Key: 密钥" -H "Content-Type: application/json" -d '{"wei
 # （管理员）设置节点备注（空字符串清除）
 curl -X PUT -H "X-API-Key: 密钥" -H "Content-Type: application/json" -d '{"note": "洛杉矶 CN2"}' ${location.origin}/api/v1/open/nodes/节点ID/note
 
-# （管理员）升级节点到面板内置的版本
+# （管理员）创建单节点滚动升级任务，需节点授权，202 仅表示已受理
 curl -X POST -H "X-API-Key: 密钥" ${location.origin}/api/v1/open/nodes/节点ID/upgrade` : '')}
             </pre>
             <p style={{ color: '#79747e', margin: 0 }}>也可以用请求头 Authorization: Bearer 密钥。节点 ID 在 status 返回的数据里。</p>
@@ -297,7 +362,7 @@ curl -X POST -H "X-API-Key: 密钥" ${location.origin}/api/v1/open/nodes/节点I
         onOk={() =>
           api('PUT', `/admin/nodes/${weightOf!.id}/weight`, { weight: weight ?? 0 }).then(
             () => {
-              message.success('已保存，入口节点会立即按新权重分配连接')
+              message.success('权重已保存，节点同步后用于新连接的调度')
               setWeightOf(null)
               load()
             },
@@ -306,9 +371,9 @@ curl -X POST -H "X-API-Key: 密钥" ${location.origin}/api/v1/open/nodes/节点I
         }
       >
         <InputNumber min={0} max={10000} precision={0} value={weight} onChange={setWeight} style={{ width: '100%' }} />
-        <p style={{ color: '#79747e', margin: '10px 0 0' }}>
-          同一出口组内，入口按权重比例把新连接分配给各个出口节点。填 0 恢复默认（节点启动参数 -weight，没有则为 1）。
-        </p>
+        <Typography.Paragraph type="secondary" style={{ margin: '10px 0 0' }}>
+          权重越大，节点可分担的连接越多。实际分配还取决于出口组的调度策略和线路状态。填 0 恢复默认（节点启动参数 -weight，没有则为 1）。
+        </Typography.Paragraph>
       </Modal>
     </div>
   )

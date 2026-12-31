@@ -15,7 +15,7 @@ import { Field } from '../../components/ui'
 import Rules from '../Rules'
 
 interface Draft {
-  id: number; username: string; enabled: boolean; admin: boolean; group_id: number; used_gib: number; limit_gib: number
+  id: number; username: string; enabled: boolean; admin: boolean; allow_device: boolean; group_id: number; used_gib: number; limit_gib: number
   expire: Dayjs | null; max_rules: number; speed_mbps: number; ip_limit: number; conn_limit: number; balance: number; note: string
 }
 const allCols = ['UID', '用户名', '过期时间', '流量', '套餐', '用户组', '最大规则数', '钱包余额', '操作', '备注']
@@ -92,7 +92,7 @@ export default function AdminUsers() {
   }
   const edit = (u: User) =>
     setD({
-      id: u.id, username: u.username, enabled: u.enabled, admin: u.admin, group_id: u.group_id,
+      id: u.id, username: u.username, enabled: u.enabled, admin: u.admin, allow_device: !!u.allow_device, group_id: u.group_id,
       used_gib: +(u.traffic_used / GIB).toFixed(2), limit_gib: +(u.traffic_limit / GIB).toFixed(2),
       expire: u.expire_at ? dayjs(u.expire_at) : null, max_rules: u.max_rules, speed_mbps: +(u.speed_limit / MBPS).toFixed(2),
       ip_limit: u.ip_limit, conn_limit: u.conn_limit, balance: u.balance, note: u.note,
@@ -102,7 +102,7 @@ export default function AdminUsers() {
     run(
       () =>
         api('PUT', `/admin/users/${d.id}`, {
-          enabled: d.enabled, admin: d.admin, group_id: d.group_id, traffic_used: Math.round(d.used_gib * GIB),
+          enabled: d.enabled, admin: d.admin, allow_device: d.allow_device, group_id: d.group_id, traffic_used: Math.round(d.used_gib * GIB),
           traffic_limit: Math.round(d.limit_gib * GIB), expire_at: d.expire ? d.expire.toISOString() : null,
           max_rules: d.max_rules, speed_limit: Math.round(d.speed_mbps * MBPS), ip_limit: d.ip_limit,
           conn_limit: d.conn_limit, balance: d.balance, note: d.note,
@@ -199,6 +199,7 @@ export default function AdminUsers() {
       <Modal title={d ? `编辑用户 ${d.username} (UID=${d.id})` : ''} open={!!d} onOk={save} onCancel={() => setD(null)} width={416} className="tight-form" destroyOnClose>
         {d && (
           <>
+            <Field label="允许单端隧道" inline><Switch checked={d.allow_device} onChange={(v) => set({ allow_device: v })} /></Field>
             <Field label="封禁" inline><Switch checked={!d.enabled} onChange={(v) => set({ enabled: !v })} /></Field>
             <Field label="管理员" inline><Switch checked={d.admin} onChange={(v) => set({ admin: v })} /></Field>
             <Field label="用户组 ID"><InputNumber style={{ width: '100%' }} min={0} precision={0} value={d.group_id} onChange={(v) => set({ group_id: v ?? 0 })} /></Field>

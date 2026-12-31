@@ -2,8 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,16 +12,14 @@ import (
 )
 
 // 用 var 而不是 const：测试在线升级时可以用 -ldflags "-X main.panelVersion=..." 构建一个"旧版本"
-var panelVersion = "0.9.6"
+var panelVersion = "0.21.0-dev"
 
-// nodeVersion 是内嵌的节点端安装包的版本，节点上报的版本与它不同时界面会提示升级。
-const nodeVersion = "0.9.6"
+// nodeVersion 是内嵌的节点端安装包的版本，升级计划只允许安装更高版本。
+var nodeVersion = "0.21.0-dev"
 
 // ---------- KV：站点设置、支付通道、套餐、兑换码、推送设置 ----------
-//
-// 这些设置目前只做保存和展示：支付通道、套餐、兑换码、邀请、Telegram 推送都没有接入实际业务。
 
-var kvKeys = map[string]bool{"site": true, "pay": true, "plans": true, "redeem": true, "invite": true, "push": true, "dg_cats": true}
+var kvKeys = map[string]bool{"site": true, "pay": true, "plans": true, "redeem": true, "invite": true, "push": true, "dg_cats": true, "device_order": true, "usergroup_order": true}
 
 func getKV(key string, into any) bool {
 	var kv KV
@@ -54,7 +53,23 @@ func handleAdminPutKV(c *gin.Context) {
 		fail(c, 400, "JSON 格式错误")
 		return
 	}
-	db.Save(&KV{Key: key, Value: string(body)})
+	if key == "site" {
+		var cfg siteSettings
+		if json.Unmarshal(body, &cfg) != nil || !validNodeMirrors(cfg.NodeMirrors, cfg.NodeOverseas) {
+			fail(c, 400, "请检查站点设置。节点镜像最多 6 个，海外主线路 1 个。请使用不含凭据、路径和参数的 HTTPS 地址")
+			return
+		}
+	}
+	if key == "device_order" || key == "usergroup_order" {
+		var order []uint
+		if json.Unmarshal(body, &order) != nil {
+			fail(c, 400, "排序需为 ID 列表")
+			return
+		}
+	}
+	if dbFail(c, db.Save(&KV{Key: key, Value: string(body)}).Error) {
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -63,16 +78,53 @@ func saveKV(key string, v any) {
 	db.Save(&KV{Key: key, Value: string(raw)})
 }
 
-// siteSettings 是「站点设置 - 基本」和公告。只有 title、allow_register、notice 实际生效。
+// siteSettings 是「站点设置 - 基本」和公告。
 type siteSettings struct {
-	Title          string `json:"title"`
-	AllowRegister  *bool  `json:"allow_register"`
-	Notice         string `json:"notice"`
-	DiagnoseHideIP int    `json:"diagnose_hide_ip"`
+	NodeMirrors       string `json:"node_mirrors"`
+	NodeOverseas      string `json:"node_overseas"`
+	AllowLookingGlass bool   `json:"allow_looking_glass"`
+	CaptchaPolicy     int    `json:"register_captcha_policy"`
+	ThemePolicy       int    `json:"theme_policy"`
+	Landscape         string `json:"bg_landscape"`
+	Portrait          string `json:"bg_portrait"`
+	Title             string `json:"title"`
+	AllowRegister     *bool  `json:"allow_register"`
+	Notice            string `json:"notice"`
+	DiagnoseHideIP    int    `json:"diagnose_hide_ip"`
 	// 允许用户自带出口（单端隧道）
 	AllowUserEgress bool `json:"allow_user_egress"`
 	// 邀请注册策略：0 无限制，1 不允许邀请注册，2 仅开放邀请注册
 	RegisterPolicy int `json:"register_policy"`
+}
+
+// Only the browser and node use these public origins. The panel never fetches
+// operator-supplied links, and private proxy URLs do not belong in site settings.
+func validNodeMirrors(raw, overseas string) bool {
+	mirrors := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' || r == '，' })
+	if len(mirrors) > 6 || len(raw) > 2048 || len(overseas) > 300 {
+		return false
+	}
+	if strings.TrimSpace(overseas) != "" {
+		mirrors = append(mirrors, overseas)
+	}
+	for _, item := range mirrors {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		u, err := url.Parse(item)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || strings.ContainsAny(item, "@?#,，%") || strings.HasSuffix(u.Host, ":") {
+			return false
+		}
+		if u.Port() != "" {
+			port, err := strconv.ParseUint(u.Port(), 10, 16)
+			if err != nil || port == 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func loadSite() siteSettings {
@@ -95,8 +147,9 @@ func registerAllowed() bool {
 
 func handleSite(c *gin.Context) {
 	s := loadSite()
-	c.JSON(200, gin.H{"title": s.Title, "allow_register": registerAllowed(), "notice": s.Notice,
-		"allow_user_egress": s.AllowUserEgress, "register_policy": s.RegisterPolicy,
+	c.JSON(200, gin.H{"node_base_url": installOrigin(), "node_mirrors": s.NodeMirrors, "node_overseas": s.NodeOverseas, "title": s.Title, "allow_register": registerAllowed(), "notice": s.Notice,
+		"register_captcha_policy": s.CaptchaPolicy, "theme_policy": s.ThemePolicy, "bg_landscape": s.Landscape, "bg_portrait": s.Portrait,
+		"allow_looking_glass": s.AllowLookingGlass, "allow_user_egress": s.AllowUserEgress, "register_policy": s.RegisterPolicy,
 		"tg_enabled": loadPush().TGEnabled, "version": panelVersion, "node_version": nodeVersion, "diagnose_hide_ip": s.DiagnoseHideIP})
 }
 
@@ -149,6 +202,8 @@ func handleAutoRenew(c *gin.Context) {
 
 // nodeRow 是探针页（以及探针开放接口）里的一个节点。
 type nodeRow struct {
+	CapacityMbps   int             `json:"capacity_mbps,omitempty"`
+	Ports          map[string]int  `json:"ports,omitempty"`
 	ID             uint            `json:"id"`
 	Name           string          `json:"name"`
 	Note           string          `json:"note"` // 管理员给这台机器写的备注
@@ -174,6 +229,17 @@ func statusRow(n *Node, admin bool) nodeRow {
 	nr := nodeRow{ID: n.ID, Name: n.Name, Note: n.Note, IP: n.host(), IP6: n.IP6, Version: n.Version, Conns: n.Conns, ConnsTCP: n.Conns - n.ConnsUDP, ConnsUDP: n.ConnsUDP, Weight: n.weight(),
 		Online: n.online(), LastSeen: n.LastSeen, Status: lv.Status,
 		Terminal: admin && lv.Terminal && nodeConnected(n.ID)}
+	if admin {
+		nr.CapacityMbps = n.CapacityMbps
+	}
+	if admin && nr.Online {
+		nr.Ports = map[string]int{}
+		for name, p := range map[string]int{"direct": n.DirectPort, "ws": n.WSPort, "tls": n.TLSPort, "udp": n.UDPPort, "reverse": n.RevPort} {
+			if p > 0 {
+				nr.Ports[name] = p
+			}
+		}
+	}
 	if !nr.Online || len(nr.Status) == 0 {
 		nr.Status = json.RawMessage("null")
 	}
@@ -240,67 +306,3 @@ func handleStatus(c *gin.Context) {
 // 站点开启后，用户可以建自己的出口设备组、把自己的机器对接上来。这种出口只有本人能用，倍率为 0。
 
 const maxUserEgress = 5
-
-func handleListMyEgress(c *gin.Context) {
-	groups := []DeviceGroup{}
-	db.Where("owner_id = ?", me(c).ID).Order("id").Find(&groups)
-	on := onlineCounts()
-	type row struct {
-		ID     uint   `json:"id"`
-		Name   string `json:"name"`
-		Token  string `json:"token"`
-		Online int    `json:"online"`
-	}
-	out := make([]row, 0, len(groups))
-	for _, g := range groups {
-		out = append(out, row{g.ID, g.Name, g.Token, on[g.ID]})
-	}
-	c.JSON(200, out)
-}
-
-func handleCreateMyEgress(c *gin.Context) {
-	u := me(c)
-	if !loadSite().AllowUserEgress && !u.Admin {
-		fail(c, 403, "本站没有开放用户自带出口")
-		return
-	}
-	var req struct {
-		Name string `json:"name"`
-	}
-	if c.ShouldBindJSON(&req) != nil {
-		fail(c, 400, "请求格式错误")
-		return
-	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || len(req.Name) > 64 {
-		fail(c, 400, "名称需为 1-64 个字符")
-		return
-	}
-	var n int64
-	if db.Model(&DeviceGroup{}).Where("owner_id = ?", u.ID).Count(&n); n >= maxUserEgress {
-		fail(c, 400, fmt.Sprintf("每个用户最多 %d 个自带出口", maxUserEgress))
-		return
-	}
-	g := DeviceGroup{Name: req.Name, Type: GroupOut, OwnerID: u.ID, TunnelProto: "tls_simple",
-		Token: randHex(20), TunnelKey: randHex(24), TunnelPort: freeTunnelPort(), HideInStatus: 1}
-	if dbFail(c, db.Create(&g).Error) {
-		return
-	}
-	c.JSON(200, gin.H{"id": g.ID, "name": g.Name, "token": g.Token, "online": 0})
-}
-
-func handleDeleteMyEgress(c *gin.Context) {
-	var g DeviceGroup
-	if db.First(&g, "id = ? AND owner_id = ?", c.Param("id"), me(c).ID).Error != nil {
-		fail(c, 404, "出口不存在")
-		return
-	}
-	var n int64
-	if db.Model(&Rule{}).Where("out_group_id = ?", g.ID).Count(&n); n > 0 {
-		fail(c, 400, "还有规则在使用这个出口，请先修改或删除这些规则")
-		return
-	}
-	db.Delete(&Node{}, "group_id = ?", g.ID)
-	db.Delete(&g)
-	c.JSON(200, gin.H{"ok": true})
-}

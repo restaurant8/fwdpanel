@@ -1,0 +1,106 @@
+.history-monitor {
+  --hm-blue: #1677ed;
+  --hm-green: #008977;
+  --hm-violet: #8451dc;
+  --hm-amber: #ce7100;
+  --hm-rose: #dc4166;
+  container-type: inline-size;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+body.dark .history-monitor {
+  --hm-blue: #61adff;
+  --hm-green: #42cbb0;
+  --hm-violet: #ba95ff;
+  --hm-amber: #ffad42;
+  --hm-rose: #ff788a;
+}
+.history-monitor, .hm-filters, .hm-host, .hm-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.hm-heading, .hm-row, .hm-controls, .hm-links, .hm-meta, .hm-legend, .hm-legend > div, .hm-chart-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hm-heading, .hm-meta, .hm-chart-title { justify-content: space-between; gap: 8px; }
+.hm-controls, .hm-links { gap: 8px 16px; }
+.hm-controls label { cursor: pointer; }
+.hm-heading h2, .hm-chart h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.hm-heading h2 { scroll-margin-top: 28px; }
+.hm-muted, .hm-label, .hm-meta, .hm-chart-title span, .hm-legend span { color: var(--hm-muted); font-size: 13px; }
+.hm-filters {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  align-items: end;
+  margin-top: 16px;
+}
+.hm-label { margin-bottom: 4px; }
+.hm-label .ant-badge { margin-left: 6px; }
+.hm-label .ant-badge-status-text { color: inherit; font-size: 12px; }
+.hm-filters .ant-select { width: 100%; min-width: 0; }
+.hm-window .ant-select { display: none; }
+.hm-meta { margin-top: 12px; font-size: 12px; }
+.hm-link { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.hm-host { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.hm-chart .ant-card-body { padding: 16px 20px 10px; }
+.hm-chart h3 { font-size: 15px; }
+.hm-chart-title span { font-weight: 400; font-size: 12px; }
+.hm-chart-title .hm-selected { color: var(--hm-accent); font-weight: 500; }
+.hm-chart-title .hm-fault { color: var(--hm-rose); font-weight: 500; }
+.hm-alert-key::before {
+  content: '';
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-inline-end: 5px;
+  background: var(--hm-rose);
+  opacity: .35;
+}
+.hm-legend { gap: 4px 16px; margin: 10px 0 8px; }
+.hm-legend > div { gap: 5px; }
+.hm-legend b { font-weight: 500; }
+.hm-legend b.hm-muted { font-weight: 400; }
+.hm-plot { position: relative; touch-action: pan-y; user-select: none; cursor: crosshair; outline: none; }
+.hm-plot:focus-visible { outline: 2px solid var(--hm-accent); outline-offset: 3px; border-radius: 4px; }
+.hm-plot svg { display: block; overflow: visible; }
+.hm-plot text { font-size: 11px; fill: var(--hm-muted); }
+.hm-no-points { position: absolute; inset: 0 0 24px; display: grid; place-items: center; pointer-events: none; }
+.hm-no-points span { background: var(--hm-surface); color: var(--hm-muted); font-size: 13px; padding: 4px 10px; border-radius: 4px; }
+.hm-links { padding: 0 2px 10px; font-size: 13px; }
+.hm-dates { display: grid; gap: 12px; margin: 16px 0; }
+.hm-dates input { margin-top: 4px; min-width: 0; }
+body.dark .hm-dates input { color-scheme: dark; }
+
+@container (max-width: 1080px) {
+  .hm-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+  .hm-window { grid-column: 1 / -1; }
+  .hm-window .ant-segmented { flex: 1; }
+  .hm-window .ant-segmented-item { flex: 1; }
+  .hm-host { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hm-host .hm-chart:last-child { grid-column: 1 / -1; }
+}
+@container (max-width: 740px) {
+  .hm-top .ant-card-body { padding: 16px; }
+  .hm-link, .hm-host { grid-template-columns: minmax(0, 1fr); }
+  .hm-chart .ant-card-body { padding: 14px 16px 8px; }
+  .hm-meta, .hm-controls { gap: 6px 10px; }
+  .hm-filters { margin-top: 12px; gap: 10px; }
+  .hm-legend { gap: 4px 12px; }
+}
+@container (max-width: 580px) {
+  .hm-window .ant-segmented { display: none; }
+  .hm-window .ant-select { display: flex; flex: 1; }
+  .hm-filters { grid-template-columns: minmax(0, 1fr); }
+  .hm-heading .hm-controls { font-size: 13px; justify-content: space-between; width: 100%; }
+  .hm-heading .hm-muted { font-size: 12px; }
+  .hm-meta span { display: block; width: 100%; }
+  .hm-legend span, .hm-legend b { font-size: 12px; }
+}
+@container (max-width: 380px) {
+  .hm-heading .hm-muted { width: 100%; }
+  .hm-chart .ant-card-body { padding-inline: 12px; }
+  .hm-chart-title { gap: 4px; }
+}

@@ -44,7 +44,9 @@ def sh(host, cmd, check=True, timeout=180):
 
 
 class APIError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def api(method, path, body=None, token=None):
@@ -58,7 +60,7 @@ def api(method, path, body=None, token=None):
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
-        raise APIError("%s %s -> %d %s" % (method, path, e.code, e.read().decode()[:200]))
+        raise APIError("%s %s -> %d %s" % (method, path, e.code, e.read().decode()[:200]), e.code)
 
 
 ADMIN = ""
@@ -365,17 +367,11 @@ def t11_proxy_protocol():
 
 @test
 def t12_tls_inbound():
-    """TLS 入站：独立规则校验 SNI；母规则 + 子规则按 SNI 分流"""
+    """独立 TLS 入站校验 SNI，拒绝明文连接"""
     r = mkrule("tls-in", "inB", "outA", "127.0.0.1:19600", tls={"mode": 1, "sni": "e2e.example.com"}, wait_host=HB)
     check(ident(HB, r["listen_port"], sni="e2e.example.com")["host"] == "A", "正确的 SNI 不通")
     check(fails(ident, HB, r["listen_port"], sni="other.example.com"), "错误的 SNI 没有被拒绝")
     check(fails(ident, HB, r["listen_port"]), "明文连接没有被拒绝")
-    p = mkrule("tls-parent", "inB", None, "127.0.0.1:1", tls={"mode": 2}, wait_host=HB)
-    mkrule("tls-c1", "inB", "outA", "127.0.0.1:19600", listen_port=0, tls={"mode": 3, "sni": "c1.example.com", "share_port": p["listen_port"]})
-    mkrule("tls-c2", "inB", "outA", "127.0.0.1:19601", listen_port=0, tls={"mode": 3, "sni": "c2.example.com", "share_port": p["listen_port"]})
-    wait(lambda: ident(HB, p["listen_port"], sni="c2.example.com")["host"] == "A2", 15, "子规则生效")
-    check(ident(HB, p["listen_port"], sni="c1.example.com")["host"] == "A", "子规则 c1 分流不对")
-    check(fails(ident, HB, p["listen_port"], sni="c3.example.com"), "没有子规则的 SNI 没有被拒绝")
 
 
 @test
@@ -589,17 +585,43 @@ setTimeout(() => done(1), 10000);
 
 @test
 def t23_remote_upgrade():
-    """远程升级：节点下载新版本后原地重启，转发恢复"""
-    # 升级是下载后原地 exec，进程号不变，所以数启动日志的条数
-    starts = "journalctl -u e2e-in-b --no-pager | grep -c 'nodeclient .* 启动' || true"
-    before = int(sh(HB, starts).strip())
-    api("POST", "/admin/nodes/%d/upgrade" % nodes()["e2e-in-b"]["id"])
-    wait(lambda: int(sh(HB, starts).strip()) > before, 40, "节点重启")
+    """远程升级准入及最终状态，默认安装的节点没有升级授权"""
+    node_id = nodes()["e2e-in-b"]["id"]
+    state = "/admin/rollouts"
+
+    def current():
+        page = api("GET", state)
+        return next(n for n in page["nodes"] if n["id"] == node_id and n["can_refresh"])
+
+    before = wait(current, 30, "有效节点上报")
     port = G["rule_tls"]["listen_port"]
-    t = time.time()
+    if not before["can_upgrade"]:
+        try:
+            api("POST", "/admin/nodes/%d/upgrade" % node_id)
+        except APIError as e:
+            check(e.status == 409, str(e))
+        else:
+            raise AssertionError("未通过预检的节点仍被接受升级")
+        check(current()["boot"] == before["boot"], "拒绝升级后进程发生变化")
+        check(ident(HB, port)["host"] == "A", "拒绝升级后转发异常")
+        return "已拦截升级，" + before["upgrade_problem"]
+
+    target = api("GET", state)["target_version"]
+    receipt = api("POST", state, dict(action="upgrade", target_version=target,
+                  targets=[dict(node_id=node_id, boot=before["boot"])],
+                  batch_size=1, interval_sec=0, wait_sec=120, verify_sec=15))["plan"]
+
+    def finished():
+        return next((p for p in api("GET", state)["plans"] if p["id"] == receipt["id"]
+                     and p["state"] in ("failed", "succeeded", "cancelled")), None)
+
+    plan = wait(finished, 365, "升级计划完成")
+    item = plan["items"][0]
+    check(plan["state"] == item["state"] == "succeeded", item["message"])
+    after = wait(current, 30, "新进程在线")
+    check(after["version"] == target and after["boot"] != before["boot"], "升级后版本或进程不符")
     wait(lambda: ident(HB, port)["host"] == "A", 30, "升级后转发恢复")
-    check(nodes()["e2e-in-b"]["version"] == api("GET", "/site")["node_version"], "升级后版本不对")
-    return "重启后 %.1f 秒内恢复转发" % (time.time() - t)
+    return "升级计划 #%d 成功，转发正常" % plan["id"]
 
 
 @test

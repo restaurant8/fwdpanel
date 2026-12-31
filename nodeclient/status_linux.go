@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -48,9 +49,10 @@ func readMem() (used, total uint64) {
 			avail = v * 1024
 		}
 	}
-	if total > avail {
-		used = total - avail
+	if total == 0 || avail > total || !strings.Contains(string(b), "MemAvailable:") {
+		return 0, 0
 	}
+	used = total - avail
 	return
 }
 
@@ -74,16 +76,50 @@ func readUptime() int64 {
 	return int64(v)
 }
 
-// readNet 返回所有非回环网卡累计的收、发字节数。
-func readNet() (rx, tx uint64) {
+// 选择默认路由对应的网卡，兼容只有内网地址的 NAT 主机。
+// 用户指定 COUNT_INTERFACE 时完全按配置统计，读不到路由时沿用非回环口。
+func defaultRouteIfaces() map[string]bool {
+	out := map[string]bool{}
+	if data, err := os.ReadFile("/proc/net/route"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 8 && f[1] == "00000000" && f[7] == "00000000" {
+				out[f[0]] = true
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/net/ipv6_route"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 10 && f[0] == strings.Repeat("0", 32) && f[1] == "00" && f[9] != "lo" {
+				out[f[9]] = true
+			}
+		}
+	}
+	if is, err := net.Interfaces(); err == nil {
+		for _, i := range is {
+			if i.Flags&net.FlagUp == 0 {
+				delete(out, i.Name)
+			}
+		}
+	}
+	return out
+}
+
+// readNet 返回选中网卡累计的收、发字节数。
+func readNet() (rx, tx uint64, valid bool) {
 	b, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		return
 	}
+	var defaults map[string]bool
+	if len(env.countIfaces) == 0 {
+		defaults = defaultRouteIfaces()
+	}
 	for _, line := range strings.Split(string(b), "\n") {
 		name, rest, ok := strings.Cut(line, ":")
 		name = strings.TrimSpace(name)
-		if !ok || name == "lo" {
+		if !ok || name == "lo" || (len(defaults) > 0 && !defaults[name]) {
 			continue
 		}
 		if len(env.countIfaces) > 0 {
@@ -99,8 +135,12 @@ func readNet() (rx, tx uint64) {
 		if len(f) < 9 {
 			continue
 		}
-		r, _ := strconv.ParseUint(f[0], 10, 64)
-		t, _ := strconv.ParseUint(f[8], 10, 64)
+		r, errRx := strconv.ParseUint(f[0], 10, 64)
+		t, errTx := strconv.ParseUint(f[8], 10, 64)
+		if errRx != nil || errTx != nil {
+			continue
+		}
+		valid = true
 		rx += r
 		tx += t
 	}

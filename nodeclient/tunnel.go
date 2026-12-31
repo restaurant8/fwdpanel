@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
@@ -9,11 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"math"
-	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,33 +126,40 @@ func (c *wsConn) SetDeadline(t time.Time) error {
 
 // ---------- 入口侧：选择出口并握手 ----------
 
-var (
-	errNoEgress = errors.New("没有可用的出口节点")
-	egressMu    sync.Mutex
-	egressConns = map[string]*atomic.Int64{}
-)
-
-func egressCounter(addr string) *atomic.Int64 {
-	egressMu.Lock()
-	defer egressMu.Unlock()
-	c := egressConns[addr]
-	if c == nil {
-		c = new(atomic.Int64)
-		egressConns[addr] = c
-	}
-	return c
-}
+var errNoEgress = errors.New("没有可用的出口节点")
 
 // tunnelConn 在关闭时归还出口连接计数。
 type tunnelConn struct {
 	net.Conn
 	once    sync.Once
 	counter *atomic.Int64
+	bytes   *atomic.Int64
+	mux     *muxEntry
+}
+
+func (t *tunnelConn) Read(p []byte) (int, error) {
+	n, err := t.Conn.Read(p)
+	if t.bytes != nil && n > 0 {
+		t.bytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (t *tunnelConn) Write(p []byte) (int, error) {
+	n, err := t.Conn.Write(p)
+	if t.bytes != nil && n > 0 {
+		t.bytes.Add(int64(n))
+	}
+	return n, err
 }
 
 func (t *tunnelConn) Close() error {
-	t.once.Do(func() { t.counter.Add(-1) })
-	return t.Conn.Close()
+	err := t.Conn.Close()
+	t.once.Do(func() {
+		t.counter.Add(-1)
+		t.mux.release()
+	})
+	return err
 }
 
 func (t *tunnelConn) CloseWrite() error {
@@ -162,16 +169,46 @@ func (t *tunnelConn) CloseWrite() error {
 	return t.Conn.Close()
 }
 
-// 出口使用自签证书，这里不校验证书，身份由握手签名确认。
-var tunnelTLS = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}
+// 拨号、主动探测和复用使用完全相同的身份与超时逻辑。
+func dialTransportBefore(out *outCfg, id routeKey, deadline time.Time) (net.Conn, error) {
+	if deadline.IsZero() {
+		deadline = time.Now().Add(dialTimeout)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return dialTransportContext(ctx, out, id)
+}
 
-// dialTransport 建立到出口的底层连接（tls 或 ws），还没有做隧道握手。
-func dialTransport(out *outCfg, addr string) (net.Conn, error) {
-	if out.Proto == "ws" {
-		d := websocket.Dialer{
-			HandshakeTimeout: dialTimeout,
-			NetDial:          func(network, a string) (net.Conn, error) { return dialOut(network, a, dialTimeout) },
+// DNS、TCP、协议协商共用一个截止时间。取消竞速只关闭本次尚未交付的连接。
+func dialTransportContext(ctx context.Context, out *outCfg, id routeKey) (net.Conn, error) {
+	addr := id.addr
+	var conf *tls.Config
+	switch out.Proto {
+	case "ws", "http", "direct":
+	case "tls", "tls_simple", "":
+		var err error
+		if conf, err = nodeClientTLS(id.pins, out.TLS); err != nil {
+			return nil, err
 		}
+	default:
+		return nil, errors.New("不支持的隧道协议")
+	}
+	deadline, _ := ctx.Deadline()
+	var stop func() bool
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+	dial := func(_ context.Context, network, a string) (net.Conn, error) {
+		raw, err := dialOutContext(ctx, network, a)
+		if err == nil {
+			stop = context.AfterFunc(ctx, func() { raw.Close() })
+		}
+		return raw, err
+	}
+	if out.Proto == "ws" {
+		d := websocket.Dialer{NetDialContext: dial}
 		path, hdr := out.WSPath, http.Header{}
 		if path == "" {
 			path = "/tunnel"
@@ -179,19 +216,48 @@ func dialTransport(out *outCfg, addr string) (net.Conn, error) {
 		if out.WSHost != "" {
 			hdr.Set("Host", out.WSHost) // 经 CDN 时回源域名和连接地址不同
 		}
-		ws, _, err := d.Dial("ws://"+addr+path, hdr)
+		ws, _, err := d.DialContext(ctx, "ws://"+addr+path, hdr)
 		if err != nil {
 			return nil, err
 		}
 		return &wsConn{ws: ws}, nil
 	}
-	raw, err := dialOut("tcp", addr, dialTimeout)
+	raw, err := dial(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	c := tls.Client(raw, tunnelTLS)
-	raw.SetDeadline(time.Now().Add(dialTimeout))
-	if err := c.Handshake(); err != nil {
+	if out.Proto == "direct" {
+		return raw, nil
+	}
+	if out.Proto == "http" {
+		raw.SetDeadline(deadline)
+		path := out.WSPath
+		if path == "" {
+			path = "/tunnel"
+		}
+		host := out.WSHost
+		if host == "" {
+			host = addr
+		}
+		req := &http.Request{Method: http.MethodConnect, Host: host, URL: &url.URL{Path: path}}
+		br := bufio.NewReader(raw)
+		if err = req.Write(raw); err == nil {
+			var res *http.Response
+			res, err = http.ReadResponse(br, req)
+			if err == nil && res.StatusCode != http.StatusOK {
+				err = fmt.Errorf("HTTP 隧道连接失败 %s", res.Status)
+			}
+		}
+		if err != nil {
+			raw.Close()
+			return nil, err
+		}
+		raw.SetDeadline(time.Time{})
+		return &peekConn{raw, br}, nil
+	}
+	c := tls.Client(raw, conf)
+	raw.SetDeadline(deadline)
+	if err := c.HandshakeContext(ctx); err != nil {
 		raw.Close()
 		return nil, err
 	}
@@ -199,103 +265,89 @@ func dialTransport(out *outCfg, addr string) (net.Conn, error) {
 	return c, nil
 }
 
-// dialTunnel 经出口组连接目标。出口组内按最小连接数挑选，
-// 组内机器全部不可用时改用故障转移组（如果有）。
-func dialTunnel(out *outCfg, h tunnelHello) (net.Conn, error) {
-	c, err := dialGroup(out, h)
-	if errors.Is(err, errNoEgress) && out.Fallback != nil {
-		if len(out.Addrs) > 0 {
-			log.Printf("规则 #%d 的出口组全部不可用，改用故障转移组", h.Rule)
-		}
-		return dialGroup(out.Fallback, h)
+// 正常按主备顺序，断路恢复时通过 dialGroups 逐步回切。
+func dialTunnel(first *outCfg, h tunnelHello) (net.Conn, error) {
+	if first != nil && first.Fallback == nil {
+		return dialGroup(first, h, false)
 	}
+	c, _, err := dialPaths(first, h, false)
 	return c, err
 }
 
-var pickMu sync.Mutex
-
-// pickEgress 从还没试过的出口里选一个：优先没被判定故障的，其次「连接数 / 权重」最小的，
-// 相同则按权重随机（连接很少、负载都是 0 时也能按权重比例分配）。
-// 选中的同时就把它的连接数加一——并发的连接才不会都挑中同一台。
-func pickEgress(out *outCfg, tried map[string]bool) (string, bool) {
-	pickMu.Lock()
-	defer pickMu.Unlock()
-	best, bestLoad, bestKey, bestDown, found := "", 0.0, 0.0, false, false
-	for i, a := range out.Addrs {
-		if tried[a] {
-			continue
-		}
-		w := 1.0
-		if i < len(out.Weights) && out.Weights[i] > 0 {
-			w = float64(out.Weights[i])
-		}
-		load, down := float64(egressCounter(a).Load())/w, egressDown(a)
-		// 加权随机抽样：key = u^(1/w)，key 最大的被选中的概率正比于权重
-		key := math.Pow(rand.Float64(), 1/w)
-		if !found || (bestDown && !down) || (bestDown == down && (load < bestLoad || (load == bestLoad && key > bestKey))) {
-			best, bestLoad, bestKey, bestDown, found = a, load, key, down, true
-		}
-	}
-	if found {
-		egressCounter(best).Add(1)
-	}
-	return best, found
+// 单组路径（包括链式出口的下一跳）不需要决定主备顺序。
+func dialGroup(out *outCfg, h tunnelHello, backup bool) (net.Conn, error) {
+	c, _, err := pathPlan{planGroup(out, backup, false)}.connect(h)
+	return c, err
 }
 
-// dialGroup 用这个出口组的密钥给 h 签名，然后逐个尝试组内的出口，直到有一个握手成功。
-func dialGroup(out *outCfg, h tunnelHello) (net.Conn, error) {
-	if out.Reverse {
-		return dialReverse(out, h)
+// 先应用协议约束和全局回切份额，再准备候选线路。
+func dialPaths(first *outCfg, h tunnelHello, datagram bool) (net.Conn, bool, error) {
+	plan := make(pathPlan, 0, 2)
+	for out := range dialGroups(first, datagram) {
+		plan = append(plan, planGroup(out, out != first, datagram))
 	}
-	failTimeout := time.Duration(out.FailTimeout) * time.Second
-	h.TS = time.Now().Unix()
-	h.Sig = h.sign(out.Key)
-	hello, _ := json.Marshal(h)
-	tried := map[string]bool{}
+	return plan.connect(h)
+}
+
+func (p pathPlan) connect(h tunnelHello) (net.Conn, bool, error) {
 	for {
-		addr, ok := pickEgress(out, tried)
-		if !ok {
-			return nil, errNoEgress
+		a, c := p.firstTransport()
+		if a == nil {
+			return nil, false, errNoEgress
 		}
-		tried[addr] = true
-		counter := egressCounter(addr) // pickEgress 已经加过一，失败时要减回去
-		var c net.Conn
-		var err error
-		if out.Mux {
-			c, err = openMuxStream(out, addr)
-		} else {
-			closeMux(out, addr) // 复用被关掉后，释放之前留下的复用连接
-			c, err = dialTransport(out, addr)
-		}
-		if err != nil {
-			counter.Add(-1)
-			egressFail(addr, out.MaxFail, failTimeout)
-			log.Printf("出口 %s 不可用: %v", addr, err)
+		if a.group.native {
+			conn, err := requestDatagram(c, h)
+			if err == nil {
+				return a.established(conn, h.Rule, a.group.backup), false, nil
+			}
+			if errors.Is(err, errDatagramTarget) {
+				a.finish(nil, true)
+				return nil, false, err
+			}
+			a.failed(err)
 			continue
 		}
-		c.SetDeadline(time.Now().Add(dialTimeout + 5*time.Second))
-		if _, err = c.Write(append(hello, '\n')); err == nil {
-			var reply string
-			if reply, err = readLine(c, 512); err == nil {
-				switch {
-				case reply == "OK":
-					egressOK(addr)
-					c.SetDeadline(time.Time{})
-					return &tunnelConn{Conn: c, counter: counter}, nil
-				case strings.HasPrefix(reply, "ERR"):
-					// 出口本身正常，是目标连不上：交给上层换目标
-					egressOK(addr)
-					counter.Add(-1)
-					c.Close()
-					return nil, fmt.Errorf("目标 %s 不可用: %s", h.Target, strings.TrimSpace(reply[3:]))
-				default:
-					err = errors.New(reply)
+		conn, err := a.requestStream(c, h)
+		if !errors.Is(err, errNoEgress) {
+			return conn, true, err
+		}
+	}
+}
+
+func (a *transportCandidate) requestStream(c net.Conn, h tunnelHello) (net.Conn, error) {
+	if s := a.reverse; s != nil && !revKeys.Load().accepts(a.group.out.GroupID, s.pin, s.key) {
+		c.Close()
+		return nil, errNoEgress
+	}
+	h.TS = time.Now().Unix()
+	h.Sig = h.sign(a.group.out.Key)
+	hello, _ := json.Marshal(h)
+	c.SetDeadline(time.Now().Add(dialTimeout + 5*time.Second))
+	_, err := c.Write(append(hello, '\n'))
+	if err == nil {
+		var reply string
+		if reply, err = readTunnelReply(c, 512); err == nil {
+			switch {
+			case reply == "OK":
+				c.SetDeadline(time.Time{})
+				if a.reverse != nil {
+					reverseActive.Add(1)
+					return &tunnelConn{Conn: c, counter: &reverseActive}, nil
 				}
+				return a.established(c, h.Rule, a.group.backup), nil
+			case reply == "ERR" || strings.HasPrefix(reply, "ERR ") || strings.HasPrefix(reply, "DENY 目标"):
+				// 目标不可达或规则尚未同步均不应影响该节点上的其他规则。
+				c.Close()
+				if a.reverse == nil {
+					a.finish(nil, true)
+				}
+				return nil, fmt.Errorf("目标 %s 不可用: %s", h.Target, strings.TrimPrefix(reply, "ERR "))
+			default:
+				err = errors.New(reply)
 			}
 		}
-		counter.Add(-1)
-		c.Close()
-		egressFail(addr, out.MaxFail, failTimeout)
-		log.Printf("出口 %s 握手失败: %v", addr, err)
 	}
+	c.Close()
+	a.failed(err)
+	return nil, errNoEgress
 }

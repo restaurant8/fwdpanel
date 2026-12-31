@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +96,7 @@ func handleAdminStats(c *gin.Context) {
 	}
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-	c.JSON(200, gin.H{"users": users, "today_bytes": sum(today), "yesterday_bytes": sum(yesterday),
+	c.JSON(200, gin.H{"traffic_queue": queueStats(), "users": users, "today_bytes": sum(today), "yesterday_bytes": sum(yesterday),
 		"recharge_today": recharge(day, day.AddDate(0, 0, 1)), "recharge_yesterday": recharge(day.AddDate(0, 0, -1), day),
 		"recharge_month": recharge(month, month.AddDate(0, 1, 0)), "recharge_last_month": recharge(month.AddDate(0, -1, 0), month),
 		"user_rank_today": userRank(today), "user_rank_yesterday": userRank(yesterday),
@@ -105,6 +106,7 @@ func handleAdminStats(c *gin.Context) {
 // ---------- 用户 ----------
 
 type userReq struct {
+	AllowDevice  *bool      `json:"allow_device"`
 	Username     string     `json:"username"`
 	Password     string     `json:"password"`
 	Admin        bool       `json:"admin"`
@@ -159,6 +161,9 @@ func handleAdminCreateUser(c *gin.Context) {
 		Enabled: req.Enabled, TrafficLimit: req.TrafficLimit, MaxRules: req.MaxRules, ExpireAt: req.ExpireAt,
 		GroupID: req.GroupID, SpeedLimit: req.SpeedLimit, IPLimit: req.IPLimit, ConnLimit: req.ConnLimit,
 		Balance: req.Balance, Note: req.Note}
+	if req.AllowDevice != nil {
+		u.AllowDevice = *req.AllowDevice
+	}
 	if db.Create(&u).Error != nil {
 		fail(c, 409, "用户名已存在")
 		return
@@ -214,6 +219,9 @@ func handleAdminUpdateUser(c *gin.Context) {
 		db.Delete(&Session{}, "user_id = ?", u.ID)
 	}
 	u.Admin, u.Enabled = req.Admin, req.Enabled
+	if req.AllowDevice != nil {
+		u.AllowDevice = *req.AllowDevice
+	}
 	u.TrafficLimit, u.MaxRules, u.ExpireAt = req.TrafficLimit, req.MaxRules, req.ExpireAt
 	u.GroupID, u.SpeedLimit, u.IPLimit = req.GroupID, req.SpeedLimit, req.IPLimit
 	u.ConnLimit, u.Balance, u.Note = req.ConnLimit, req.Balance, req.Note
@@ -256,9 +264,23 @@ func handleAdminResetTraffic(c *gin.Context) {
 
 // ---------- 用户组 ----------
 
+// 未排过序的新增记录仍保留原先的相对顺序。
+func orderGroups[T any](key string, groups []T, id func(T) uint) {
+	var ids []uint
+	if !getKV(key, &ids) || len(ids) == 0 {
+		return
+	}
+	rank := map[uint]int{}
+	for i, n := range ids {
+		rank[n] = i - len(ids)
+	}
+	sort.SliceStable(groups, func(i, j int) bool { return rank[id(groups[i])] < rank[id(groups[j])] })
+}
+
 func handleAdminListUserGroups(c *gin.Context) {
 	groups := []UserGroup{}
 	db.Order("id desc").Find(&groups)
+	orderGroups("usergroup_order", groups, func(g UserGroup) uint { return g.ID })
 	type row struct {
 		UserGroup
 		Users int64 `json:"users"`
@@ -329,11 +351,12 @@ type groupReq struct {
 	Note        string  `json:"note"`
 	AllowGroups []uint  `json:"allow_groups"`
 	// 入口
-	OutLimit     string `json:"out_limit"`
-	ConnectAddr  string `json:"connect_addr"`
-	PortRange    string `json:"port_range"`
-	DirectPolicy int    `json:"direct_policy"`
-	UDPSmartBind bool   `json:"udp_smart_bind"`
+	OutLimit       string `json:"out_limit"`
+	SplitOutPolicy *bool  `json:"split_out_policy"`
+	ConnectAddr    string `json:"connect_addr"`
+	PortRange      string `json:"port_range"`
+	DirectPolicy   int    `json:"direct_policy"`
+	UDPSmartBind   bool   `json:"udp_smart_bind"`
 	// 出口 / 链式出口
 	InLimit         string `json:"in_limit"`
 	TunnelProto     string `json:"tunnel_proto"`
@@ -354,6 +377,11 @@ func (r *groupReq) apply(g *DeviceGroup) {
 	g.HopIDs = []uint{}
 	switch g.Type {
 	case GroupIn:
+		if g.ID == 0 {
+			g.SplitOutPolicy = true
+		} else if r.SplitOutPolicy != nil {
+			g.SplitOutPolicy = *r.SplitOutPolicy
+		}
 		g.OutLimit, g.ConnectAddr, g.PortRange = r.OutLimit, r.ConnectAddr, r.PortRange
 		g.DirectPolicy, g.UDPSmartBind = r.DirectPolicy, r.UDPSmartBind
 	case GroupOut:
@@ -410,12 +438,12 @@ func (r *groupReq) validate(selfID uint) string {
 		switch r.TunnelProto {
 		case "":
 			return "请选择协议"
-		case "ws", "http", "tls_simple":
+		case "ws", "http", "tls_simple", "direct":
 		default:
-			return "协议需为 ws、http 或 tls_simple"
+			return "协议需为 ws、http、direct 或 tls_simple"
 		}
-		if r.OfflineDrain < 0 {
-			return "负载下线不能为负数"
+		if r.OfflineDrain != 0 && (r.OfflineDrain < 20 || r.OfflineDrain > 2147483647) {
+			return "负载下线至少 20 秒"
 		}
 		if r.FailoverGroupID != 0 {
 			if r.FailoverGroupID == selfID {
@@ -429,8 +457,8 @@ func (r *groupReq) validate(selfID uint) string {
 		if msg := idList(r.InLimit, "限制入口"); msg != "" {
 			return msg
 		}
-		if len(r.Hops) == 0 || len(r.Hops) > maxChainHops {
-			return fmt.Sprintf("链式出口需要配置 1~%d 跳", maxChainHops)
+		if len(r.Hops) < 2 || len(r.Hops) > maxChainHops {
+			return fmt.Sprintf("链式出口需要配置 2~%d 跳", maxChainHops)
 		}
 		seen := map[uint]bool{}
 		for i, id := range r.Hops {
@@ -449,7 +477,16 @@ func (r *groupReq) validate(selfID uint) string {
 }
 
 // groupConfig 是设备组「高级编辑」里的 JSON，都是界面表单上没有的设置。
+type tunnelOptions struct {
+	SNI  string   `json:"sni,omitempty"`
+	ALPN []string `json:"alpn,omitempty"`
+}
 type groupConfig struct {
+	Schedule     string         `json:"schedule,omitempty"` // 出口组的选路策略
+	Protocol     string         `json:"protocol,omitempty"`
+	TLS          *tunnelOptions `json:"tls,omitempty"`
+	UDPOverTCP   bool           `json:"udp_over_tcp,omitempty"`
+	TimeoutAlias *int           `json:"fail_timout_sec,omitempty"`
 	// ---- 入口 ----
 	DisableUDP *bool `json:"disable_udp,omitempty"`
 	// 入站屏蔽（只对 TCP 生效，后缀匹配）
@@ -457,7 +494,7 @@ type groupConfig struct {
 	BlockedHost     []string `json:"blocked_host,omitempty"`
 	AllowedHost     []string `json:"allowed_host,omitempty"`
 	BlockedPath     []string `json:"blocked_path,omitempty"`
-	// 出口故障判定：连续失败 max_fail 次后，fail_timeout_sec 秒内不再分配新连接
+	// 出口故障判定：连续失败 max_fail 次后暂停分配新连接，fail_timeout_sec 为空时自动退避
 	MaxFail        int `json:"max_fail,omitempty"`
 	FailTimeoutSec int `json:"fail_timeout_sec,omitempty"`
 	// 连接这些出口组时优先用 IPv6。填出口组 ID；[0] 表示全部优先 IPv6，
@@ -466,7 +503,7 @@ type groupConfig struct {
 	// 反向隧道：这些出口组由出口主动连入口（出口在内网时用）。填出口组 ID，[0] 表示所有出口组。
 	// 只对启动时带了 -rev-port 的入口节点生效
 	ReverseGroup []uint `json:"reverse_group,omitempty"`
-	// TLS 入站策略：0 不限制；1 只允许 TLS 入站规则；2 只允许 TLS 入站规则，且只有管理员能监听端口（用户只能建子规则）
+	// TLS 入站策略：0 不限制；1 只允许 TLS 入站规则；2 只允许管理员配置 TLS 入站
 	TLSInboundPolicy int `json:"tls_inbound_policy,omitempty"`
 	// 拒绝不带 SNI 的 TLS 连接（防扫描）
 	TLSRejectEmptySNI bool `json:"tls_reject_empty_sni,omitempty"`
@@ -494,6 +531,31 @@ func (g *DeviceGroup) cfg() groupConfig {
 }
 
 func (c *groupConfig) validate() string {
+	if !validSchedule(c.Schedule) {
+		return "schedule 支持 least_load、latency、bandwidth、smart 或 global"
+	}
+	if c.TimeoutAlias != nil {
+		if c.FailTimeoutSec != 0 && c.FailTimeoutSec != *c.TimeoutAlias {
+			return "请勿填写两个不同的超时值"
+		}
+		c.FailTimeoutSec = *c.TimeoutAlias
+		c.TimeoutAlias = nil
+	}
+	switch c.Protocol {
+	case "", "tls", "tls_simple", "http", "ws", "direct":
+	default:
+		return "protocol 支持 tls、tls_simple、http、ws、direct"
+	}
+	if c.TLS != nil {
+		if len(c.TLS.SNI) > 253 || strings.ContainsAny(c.TLS.SNI, " /\\\r\n") {
+			return "TLS SNI 格式不正确"
+		}
+		for _, v := range c.TLS.ALPN {
+			if len(v) < 1 || len(v) > 255 {
+				return "ALPN 长度应为 1 到 255 字节"
+			}
+		}
+	}
 	for _, p := range c.BlockedProtocol {
 		if p != "socks" && p != "http" && p != "tls" {
 			return "blocked_protocol 只能包含 socks、http、tls"
@@ -505,8 +567,8 @@ func (c *groupConfig) validate() string {
 	if c.TLSInboundPolicy < 0 || c.TLSInboundPolicy > 2 {
 		return "tls_inbound_policy 取值为 0、1 或 2"
 	}
-	if c.MaxFail < 0 || c.FailTimeoutSec < 0 {
-		return "max_fail 和 fail_timeout_sec 不能为负数"
+	if c.MaxFail < 0 || c.FailTimeoutSec < 0 || c.FailTimeoutSec > 86400 {
+		return "max_fail 不能为负数，fail_timeout_sec 需在 0 到 86400 秒之间"
 	}
 	if c.TunnelPort != nil && (*c.TunnelPort < 1 || *c.TunnelPort > 65535) {
 		return "tunnel_port 需在 1-65535 之间"
@@ -545,8 +607,23 @@ func handleAdminGroupConfig(c *gin.Context) {
 		fail(c, 400, msg)
 		return
 	}
+	if g.Type != GroupOut && cfg.Schedule != "" {
+		fail(c, 400, "仅出口组支持调度策略")
+		return
+	}
 	if g.Type == GroupIn {
 		g.BlockUDP = cfg.DisableUDP != nil && *cfg.DisableUDP
+	}
+	if g.Type == GroupIn && (cfg.Protocol == "http" || cfg.Protocol == "ws" || cfg.Protocol == "direct") {
+		fail(c, 400, "反向隧道目前仅支持 TLS")
+		return
+	}
+	if g.Type == GroupOut && cfg.Protocol != "" {
+		g.TunnelProto = cfg.Protocol
+		if g.TunnelProto == "tls" {
+			g.TunnelProto = "tls_simple"
+		}
+		cfg.Protocol = ""
 	}
 	if g.Type == GroupOut && cfg.TunnelPort != nil {
 		g.TunnelPort = *cfg.TunnelPort
@@ -561,17 +638,25 @@ func handleAdminGroupConfig(c *gin.Context) {
 }
 
 type groupPublic struct {
-	ID     uint    `json:"id"`
-	Name   string  `json:"name"`
-	Type   string  `json:"type"`
-	Ratio  float64 `json:"ratio"`
-	Online int     `json:"online"`
+	BlockedProtocol  []string `json:"blocked_protocol,omitempty"`
+	BlockedHost      []string `json:"blocked_host,omitempty"`
+	AllowedHost      []string `json:"allowed_host,omitempty"`
+	BlockedPath      []string `json:"blocked_path,omitempty"`
+	TLSInboundPolicy int      `json:"tls_inbound_policy,omitempty"`
+	ID               uint     `json:"id"`
+	Name             string   `json:"name"`
+	Type             string   `json:"type"`
+	Ratio            float64  `json:"ratio"`
+	Online           int      `json:"online"`
 	// 仅入口组
-	DirectPolicy int    `json:"direct_policy"`
-	AllowedOut   []uint `json:"allowed_out"` // 空表示不限
-	BlockUDP     bool   `json:"block_udp"`
-	ConnectAddr  string `json:"connect_addr"`
-	PortRange    string `json:"port_range"`
+	DirectPolicy   int    `json:"direct_policy"`
+	Personal       bool   `json:"personal"`
+	SplitOutPolicy bool   `json:"split_out_policy"`
+	NoPersonal     bool   `json:"no_personal"`
+	AllowedOut     []uint `json:"allowed_out"` // 空表示不限
+	BlockUDP       bool   `json:"block_udp"`
+	ConnectAddr    string `json:"connect_addr"`
+	PortRange      string `json:"port_range"`
 	// 仅出口 / 链式出口
 	AllowedIn []uint `json:"allowed_in"` // 空表示不限
 	Hops      int    `json:"hops"`       // 链式出口的跳数
@@ -593,6 +678,7 @@ func onlineCounts() map[uint]int {
 func handleListGroupsPublic(c *gin.Context) {
 	var groups []DeviceGroup
 	db.Order("id").Find(&groups)
+	orderGroups("device_order", groups, func(g DeviceGroup) uint { return g.ID })
 	on := onlineCounts()
 	out := make([]groupPublic, 0, len(groups))
 	u := me(c)
@@ -605,7 +691,7 @@ func handleListGroupsPublic(c *gin.Context) {
 			lim.IDs = []uint{}
 		}
 		dp := g.DirectPolicy
-		if lim.NoDirect {
+		if !g.SplitOutPolicy && lim.NoPersonal {
 			dp = 0
 		}
 		online := on[g.ID]
@@ -615,8 +701,9 @@ func handleListGroupsPublic(c *gin.Context) {
 				online = on[hops[0]]
 			}
 		}
-		out = append(out, groupPublic{ID: g.ID, Name: g.Name, Type: g.Type, Ratio: g.Ratio, Online: online,
-			DirectPolicy: dp, AllowedOut: lim.IDs, BlockUDP: g.BlockUDP, ConnectAddr: g.ConnectAddr,
+		policy := g.cfg()
+		out = append(out, groupPublic{BlockedProtocol: policy.BlockedProtocol, BlockedHost: policy.BlockedHost, AllowedHost: policy.AllowedHost, BlockedPath: policy.BlockedPath, TLSInboundPolicy: policy.TLSInboundPolicy, ID: g.ID, Name: g.Name, Type: g.Type, Ratio: g.Ratio, Online: online,
+			DirectPolicy: dp, SplitOutPolicy: g.SplitOutPolicy, NoPersonal: lim.NoPersonal, Personal: g.OwnerID != 0, AllowedOut: lim.IDs, BlockUDP: g.BlockUDP, ConnectAddr: g.ConnectAddr,
 			PortRange: g.PortRange, AllowedIn: parseIDs(g.InLimit), Hops: len(parseIDs(g.Hops))})
 	}
 	c.JSON(200, out)
@@ -624,7 +711,8 @@ func handleListGroupsPublic(c *gin.Context) {
 
 func handleAdminListGroups(c *gin.Context) {
 	var groups []DeviceGroup
-	db.Order("id").Find(&groups)
+	db.Order("id desc").Find(&groups)
+	orderGroups("device_order", groups, func(g DeviceGroup) uint { return g.ID })
 	on := onlineCounts()
 	type row struct {
 		DeviceGroup
@@ -694,6 +782,8 @@ func handleAdminDeleteGroup(c *gin.Context) {
 	db.Delete(&Node{}, "group_id = ?", g.ID)
 	db.Model(&DeviceGroup{}).Where("failover_group_id = ?", g.ID).Update("failover_group_id", 0)
 	db.Delete(&g)
+	kickGroup(g.ID)
+	nudgeAll()
 	c.JSON(200, gin.H{"ok": true})
 }
 
@@ -704,8 +794,7 @@ func handleAdminResetGroupToken(c *gin.Context) {
 		fail(c, 404, "设备组不存在")
 		return
 	}
-	g.Token, g.TunnelKey = randHex(20), randHex(24)
-	if dbFail(c, db.Save(&g).Error) {
+	if dbFail(c, resetGroupCredentials(&g)) {
 		return
 	}
 	kickGroup(g.ID)
@@ -747,6 +836,8 @@ func handleAdminDeleteNode(c *gin.Context) {
 			fail(c, 409, "节点正在卸载，请等待回报")
 			return
 		}
+	} else {
+		nudgeAll()
 	}
 	c.JSON(200, gin.H{"ok": true})
 }
@@ -772,6 +863,9 @@ func handleAdminDeleteOfflineNodes(c *gin.Context) {
 	if !req.All && result.RowsAffected == 0 {
 		fail(c, 409, "节点已恢复在线、已被删除或正在卸载")
 		return
+	}
+	if result.RowsAffected > 0 {
+		nudgeAll()
 	}
 	c.JSON(200, gin.H{"deleted": result.RowsAffected})
 }

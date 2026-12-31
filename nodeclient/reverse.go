@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -36,49 +35,111 @@ func revSig(key string, gid uint, ts int64) string {
 
 // ---------- 入口侧 ----------
 
-var (
-	revKeys atomic.Pointer[map[uint]string] // 出口组 ID -> 密钥，来自当前下发的规则
-	revMu   sync.Mutex
-	revPool = map[uint][]*yamux.Session{} // 出口组 ID -> 该组各出口连进来的会话
-)
-
-// watchReverse 记录哪些出口组走反向隧道以及它们的密钥，供校验连进来的出口用。
-func watchReverse(rules []ruleCfg) {
-	keys := map[uint]string{}
-	for i := range rules {
-		if o := rules[i].Out; o != nil && o.Reverse {
-			keys[o.GroupID] = o.Key
-		}
-	}
-	revKeys.Store(&keys)
+type reverseTrust struct {
+	groups  map[uint]*outCfg
+	clients map[string]bool
 }
 
-// listenReverse 在入口上监听反向端口，接受出口连进来的会话。
-func listenReverse(port int) error {
-	cert, err := selfSignedCert()
-	if err != nil {
-		return err
+type reverseSession struct {
+	*muxLink
+	pin, key string
+}
+
+var (
+	revKeys atomic.Pointer[reverseTrust]
+	revMu   sync.Mutex
+	revPool = map[uint][]*reverseSession{}
+)
+
+func (t *reverseTrust) accepts(gid uint, pin, key string) bool {
+	if t == nil {
+		return false
 	}
-	ln, err := tls.Listen("tcp", fmt.Sprintf(":%d", port),
-		&tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS13})
-	if err != nil {
-		return err
+	o := t.groups[gid]
+	return o != nil && key != "" && o.Key == key && o.peers.accepts(pin)
+}
+
+func watchReverse(rules []ruleCfg) {
+	next := &reverseTrust{groups: make(map[uint]*outCfg), clients: make(map[string]bool)}
+	for i := range rules {
+		if o := rules[i].Out; o != nil && o.Reverse && o.peers != nil && o.Key != "" && next.groups[o.GroupID] == nil {
+			next.groups[o.GroupID] = o
+			for pin := range o.peers.allowed {
+				next.clients[pin] = true
+			}
+		}
 	}
-	log.Printf("反向隧道开始监听端口 %d", port)
+	// 注册和撤销使用同一把锁，避免过期握手在更新后重新进入会话池。
+	revMu.Lock()
+	revKeys.Store(next)
+	var retired []*reverseSession
+	for gid, list := range revPool {
+		for _, s := range list {
+			if !next.accepts(gid, s.pin, s.key) {
+				retired = append(retired, s)
+			}
+		}
+	}
+	revMu.Unlock()
+	for _, s := range retired {
+		s.Close()
+	}
+}
+
+// 持有 in.mu 时调用。反向监听失败可独立重试，不影响其他规则。
+func (in *ingress) listenReverse() {
+	if in.revPort == 0 || in.rev != nil {
+		return
+	}
+	conf, err := nodeServerTLS(nil, func(pin string) bool {
+		t := revKeys.Load()
+		return t != nil && t.clients[pin]
+	})
+	if err != nil {
+		log.Printf("反向隧道证书生成失败: %v", err)
+		return
+	}
+	ln, err := tls.Listen("tcp", net.JoinHostPort(tunnelBindHost(), fmt.Sprint(in.revPort)), conf)
+	if err != nil {
+		log.Printf("反向隧道端口 %d 监听失败: %v", in.revPort, err)
+		return
+	}
+	in.rev = ln
+	log.Printf("反向隧道开始监听端口 %d", in.revPort)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				in.mu.Lock()
+				if in.rev == ln {
+					ln.Close()
+					in.rev = nil
+					notifyService(in.repair)
+				}
+				in.mu.Unlock()
 				return
 			}
-			go acceptReverse(c)
+			go acceptReverse(c.(*tls.Conn))
 		}
 	}()
-	return nil
 }
 
-func acceptReverse(c net.Conn) {
+func (in *ingress) reversePort() int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.rev == nil {
+		return 0
+	}
+	return portOr(ports.publicRev, in.revPort)
+}
+
+func acceptReverse(c *tls.Conn) {
 	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := c.Handshake(); err != nil {
+		c.Close()
+		return
+	}
+	pin := spkiPin(c.ConnectionState().PeerCertificates[0])
 	line, err := readLine(c, 256)
 	f := strings.Fields(line)
 	if err != nil || len(f) != 4 || f[0] != "REV" {
@@ -90,7 +151,9 @@ func acceptReverse(c net.Conn) {
 	gid := uint(gid64)
 	key := ""
 	if m := revKeys.Load(); m != nil {
-		key = (*m)[gid]
+		if o := m.groups[gid]; o != nil && o.peers.accepts(pin) {
+			key = o.Key
+		}
 	}
 	d := time.Now().Unix() - ts
 	if key == "" || d > helloMaxSkew || d < -helloMaxSkew || !hmac.Equal([]byte(revSig(key, gid, ts)), []byte(f[3])) {
@@ -103,138 +166,158 @@ func acceptReverse(c net.Conn) {
 		return
 	}
 	c.SetDeadline(time.Time{})
-	sess, err := yamux.Client(c, muxConfig())
+	sess, err := newMuxLink(c)
 	if err != nil {
 		c.Close()
 		return
 	}
-	log.Printf("出口组 #%d 的一台出口已通过反向隧道连入 (%s)", gid, c.RemoteAddr())
+	session := &reverseSession{muxLink: sess, pin: pin, key: key}
 	revMu.Lock()
-	revPool[gid] = append(revPool[gid], sess)
+	if !revKeys.Load().accepts(gid, pin, key) {
+		revMu.Unlock()
+		sess.Close()
+		return
+	}
+	revPool[gid] = append(revPool[gid], session)
 	revMu.Unlock()
+	log.Printf("出口组 #%d 的一台出口已通过反向隧道连入 (%s)", gid, c.RemoteAddr())
 	<-sess.CloseChan()
 	revMu.Lock()
 	list := revPool[gid][:0]
 	for _, s := range revPool[gid] {
-		if s != sess {
+		if s != session {
 			list = append(list, s)
 		}
 	}
-	revPool[gid] = list
+	clear(revPool[gid][len(list):])
+	if len(list) == 0 {
+		delete(revPool, gid)
+	} else {
+		revPool[gid] = list
+	}
 	revMu.Unlock()
 	log.Printf("出口组 #%d 的一条反向隧道已断开", gid)
 }
 
-// dialReverse 在出口连进来的会话上开一条流并完成握手。组内有多台出口时选当前流最少的。
-func dialReverse(out *outCfg, h tunnelHello) (net.Conn, error) {
-	h.TS = time.Now().Unix()
-	h.Sig = h.sign(out.Key)
-	hello, _ := json.Marshal(h)
+var reverseActive atomic.Int64
 
+// 仅从已验证的反向会话中选择。快照不持锁等待开流或网络读写。
+// 优先近期收到回包的连接，然后比较在途开流数、现有流数和大流量压力。
+func reverseChoices(out *outCfg) []*reverseSession {
 	revMu.Lock()
-	sessions := append([]*yamux.Session(nil), revPool[out.GroupID]...)
-	revMu.Unlock()
-	// 流少的优先
-	for i := 1; i < len(sessions); i++ {
-		for j := i; j > 0 && sessions[j].NumStreams() < sessions[j-1].NumStreams(); j-- {
-			sessions[j], sessions[j-1] = sessions[j-1], sessions[j]
+	trusted := revKeys.Load()
+	var choices []*reverseSession
+	for _, s := range revPool[out.GroupID] {
+		if !s.IsClosed() && out.Key == s.key && out.peers.accepts(s.pin) && trusted.accepts(out.GroupID, s.pin, s.key) {
+			choices = append(choices, s)
 		}
 	}
-	for _, s := range sessions {
-		c, err := s.OpenStream()
-		if err != nil {
+	revMu.Unlock()
+	return choices
+}
+
+func (g *transportGroup) takeReverse() *reverseSession {
+	now := time.Now()
+	best := -1
+	bestCost := 0
+	stale := true
+	for i, s := range g.reverse {
+		if s.IsClosed() || !revKeys.Load().accepts(g.out.GroupID, s.pin, s.key) {
 			continue
 		}
-		c.SetDeadline(time.Now().Add(dialTimeout + 5*time.Second))
-		if _, err = c.Write(append(hello, '\n')); err == nil {
-			var reply string
-			if reply, err = readLine(c, 512); err == nil {
-				switch {
-				case reply == "OK":
-					c.SetDeadline(time.Time{})
-					counter := egressCounter("rev:" + strconv.Itoa(int(out.GroupID)))
-					counter.Add(1)
-					return &tunnelConn{Conn: c, counter: counter}, nil
-				case strings.HasPrefix(reply, "ERR"):
-					c.Close()
-					return nil, fmt.Errorf("目标 %s 不可用: %s", h.Target, strings.TrimSpace(reply[3:]))
-				default:
-					err = errors.New(reply)
-				}
-			}
+		old, cost := s.wire.live.stale(now), s.cost(now)
+		if best < 0 || (stale && !old) || (old == stale && cost < bestCost) {
+			best, bestCost, stale = i, cost, old
 		}
-		c.Close()
-		log.Printf("反向隧道握手失败: %v", err)
 	}
-	return nil, errNoEgress
+	if best < 0 {
+		g.reverse = nil
+		return nil
+	}
+	chosen := g.reverse[best]
+	g.reverse = append(g.reverse[:best], g.reverse[best+1:]...)
+	return chosen
 }
 
 // ---------- 出口侧 ----------
 
-type reverseDialer struct {
-	mu     sync.Mutex
-	active map[string]chan struct{} // 入口反向地址 -> 关闭信号
+// 指纹或组密钥变化后，同一地址也要重建反向隧道。
+type reverseTarget struct {
+	addr, pin, key string
+	gid            uint
 }
 
-// set 让出口保持到 addrs 里每个入口的反向连接，多的断开、少的补上。
-func (e *egress) setReverse(addrs []string, gid uint) {
+type reverseDialer struct {
+	mu     sync.Mutex
+	active map[reverseTarget]chan struct{}
+}
+
+func (e *egress) setReverse(r *syncResp) {
 	e.rev.mu.Lock()
 	defer e.rev.mu.Unlock()
 	if e.rev.active == nil {
-		e.rev.active = map[string]chan struct{}{}
+		e.rev.active = make(map[reverseTarget]chan struct{})
 	}
-	want := map[string]bool{}
-	for _, a := range addrs {
-		want[a] = true
-		if _, ok := e.rev.active[a]; !ok {
+	want := make(map[reverseTarget]bool, len(r.Reverse))
+	for _, a := range r.Reverse {
+		pin := r.ReversePins[a]
+		if !validPin(pin) || r.TunnelKey == "" || r.GroupID == 0 {
+			continue
+		}
+		dst := reverseTarget{addr: a, pin: pin, key: r.TunnelKey, gid: r.GroupID}
+		want[dst] = true
+		if _, ok := e.rev.active[dst]; !ok {
 			stop := make(chan struct{})
-			e.rev.active[a] = stop
-			go e.keepReverse(a, gid, stop)
+			e.rev.active[dst] = stop
+			go e.keepReverse(dst, stop)
 		}
 	}
-	for a, stop := range e.rev.active {
-		if !want[a] {
+	for dst, stop := range e.rev.active {
+		if !want[dst] {
 			close(stop)
-			delete(e.rev.active, a)
+			delete(e.rev.active, dst)
 		}
 	}
 }
 
-func (e *egress) keepReverse(addr string, gid uint, stop chan struct{}) {
+func (e *egress) keepReverse(dst reverseTarget, stop chan struct{}) {
+	var retry retryBackoff
 	for {
-		err := e.runReverse(addr, gid, stop)
+		started := time.Now()
+		err := e.runReverse(dst, stop)
 		select {
 		case <-stop:
 			return
 		default:
 		}
+		if time.Since(started) > 20*time.Second {
+			retry = 0
+		}
+		delay := retry.next()
 		if err != nil {
-			log.Printf("反向隧道 %s: %v，5 秒后重连", addr, err)
+			log.Printf("反向隧道 %s: %v，%v 后重连", dst.addr, err, delay.Round(time.Millisecond))
 		}
 		select {
 		case <-stop:
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(delay):
 		}
 	}
 }
 
-func (e *egress) runReverse(addr string, gid uint, stop chan struct{}) error {
-	cfg := e.cfg.Load()
-	if cfg == nil {
-		return errors.New("还没有拿到配置")
-	}
-	c, err := dialTransport(&outCfg{Proto: "tls"}, addr)
+func (e *egress) runReverse(dst reverseTarget, stop chan struct{}) error {
+	addr, gid := dst.addr, dst.gid
+	c, err := dialTransportBefore(&outCfg{Proto: "tls"}, routeKey{addr: addr, pins: dst.pin}, time.Time{})
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 	ts := time.Now().Unix()
 	c.SetDeadline(time.Now().Add(dialTimeout))
-	if _, err := fmt.Fprintf(c, "REV %d %d %s\n", gid, ts, revSig(cfg.key, gid, ts)); err != nil {
+	if _, err := fmt.Fprintf(c, "REV %d %d %s\n", gid, ts, revSig(dst.key, gid, ts)); err != nil {
 		return err
 	}
-	reply, err := readLine(c, 256)
+	reply, err := readTunnelReply(c, 256)
 	if err != nil {
 		return err
 	}
@@ -262,12 +345,12 @@ func (e *egress) runReverse(addr string, gid uint, stop chan struct{}) error {
 		}
 		go func() {
 			st.SetDeadline(time.Now().Add(10 * time.Second))
-			l, err := readLine(st, 1024)
+			l, stream, err := readTunnelHeader(st)
 			if err != nil {
 				st.Close()
 				return
 			}
-			e.serve(st, l)
+			e.serve(stream, l, dst.pin)
 		}()
 	}
 }

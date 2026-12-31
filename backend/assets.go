@@ -33,6 +33,8 @@ func pickFS(dir string, embedded embed.FS, sub string) fs.FS {
 // serveWeb 托管前端单页应用：存在的文件直接返回，其余路径回退到 index.html。
 func serveWeb(r *gin.Engine, fsys fs.FS) {
 	index, _ := fs.ReadFile(fsys, "index.html")
+	r.GET("/tz.html", func(c *gin.Context) { c.Redirect(http.StatusFound, "/#/tz") })
+	r.GET("/tz2.html", func(c *gin.Context) { c.Redirect(http.StatusFound, "/#/tz2") })
 	files := http.FileServer(http.FS(fsys))
 	r.NoRoute(func(c *gin.Context) {
 		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
@@ -71,5 +73,7 @@ func handleDownload(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
+	// 同名文件会在升级时变化，避免浏览器把上一版清单或脚本用于新节点。
+	c.Header("Cache-Control", "no-cache")
 	c.FileFromFS(name, http.FS(distFS))
 }

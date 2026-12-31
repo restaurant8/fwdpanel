@@ -3,13 +3,16 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"gorm.io/gorm"
 )
 
 // 节点除了定时同步，还会保持一条到面板的 WebSocket 长连接，用来：
@@ -22,14 +25,24 @@ import (
 //	              {t:"open",sid,cols,rows} {t:"in",sid,d:base64} {t:"resize",sid,cols,rows} {t:"close",sid}
 //	节点 -> 面板  {t:"ping"} {t:"out",sid,d:base64} {t:"exit",sid,d:原因}
 type ctlMsg struct {
-	T           string `json:"t"`
-	SID         string `json:"sid,omitempty"`
-	D           string `json:"d,omitempty"`
-	Cols        int    `json:"cols,omitempty"`
-	Rows        int    `json:"rows,omitempty"`
-	Token       string `json:"token,omitempty"`
-	ServiceName string `json:"service_name,omitempty"`
-	Rule        uint   `json:"rule,omitempty"`
+	Upgrade     *upgradeSpec    `json:"upgrade,omitempty"`
+	Service     *serviceReport  `json:"service,omitempty"`
+	Boot        string          `json:"boot,omitempty"`
+	Force       bool            `json:"force,omitempty"`
+	Auto        bool            `json:"auto,omitempty"`
+	Global      []globalHint    `json:"global,omitempty"`
+	GlobalTTL   int             `json:"global_ttl,omitempty"`
+	Decisions   []routeDecision `json:"decisions,omitempty"`
+	Routes      []routeMetric   `json:"routes,omitempty"`
+	Truncated   bool            `json:"routes_truncated,omitempty"`
+	T           string          `json:"t"`
+	SID         string          `json:"sid,omitempty"`
+	D           string          `json:"d,omitempty"`
+	Cols        int             `json:"cols,omitempty"`
+	Rows        int             `json:"rows,omitempty"`
+	Token       string          `json:"token,omitempty"`
+	ServiceName string          `json:"service_name,omitempty"`
+	Rule        uint            `json:"rule,omitempty"`
 }
 
 type wsPeer struct {
@@ -40,15 +53,20 @@ type wsPeer struct {
 func (p *wsPeer) send(m ctlMsg) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !panelCluster.ready() {
+		return http.ErrServerClosed
+	}
 	p.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return p.ws.WriteJSON(m)
 }
 
 type nodeConn struct {
+	service serviceSession
 	wsPeer
 	nodeID      uint
 	groupID     uint
 	serviceName string
+	panelHost   string
 	tmu         sync.Mutex
 	terms       map[string]*wsPeer // 终端会话 ID -> 管理员浏览器
 }
@@ -77,11 +95,27 @@ var (
 
 // nodeLive 是节点最近一次同步带上来的、不需要落库的信息。
 type nodeLive struct {
-	Status   json.RawMessage
-	Terminal bool
+	Backup                    *backupReport
+	PanelURL, PanelMoveStatus string
+	lastSync                  time.Time
+	Routes                    *routeLive
+	Status                    json.RawMessage
+	Terminal                  bool
+}
+
+// 超时很久的状态从内存释放，断线重连时随首次同步重建。
+func pruneStaleLive(now time.Time) {
+	liveMu.Lock()
+	defer liveMu.Unlock()
+	for id, l := range live {
+		if now.Sub(l.lastSync) > 10*time.Minute {
+			delete(live, id)
+		}
+	}
 }
 
 func setLive(id uint, l nodeLive) {
+	l.lastSync = time.Now()
 	liveMu.Lock()
 	live[id] = l
 	liveMu.Unlock()
@@ -127,13 +161,42 @@ func kickGroup(groupID uint) {
 
 func handleNodeWS(c *gin.Context) {
 	var g DeviceGroup
-	if tok := bearer(c); tok == "" || db.First(&g, "token = ?", tok).Error != nil {
-		fail(c, 401, "对接密钥无效")
+	if !authenticateNode(c, &g) {
 		return
 	}
+	uid, probe := c.GetHeader("X-Node-UID"), c.GetHeader("X-Node-Check-UID")
+	if probe != "" {
+		if uid != "" {
+			fail(c, 400, "控制连接参数冲突")
+			return
+		}
+		uid = probe
+	}
 	var node Node
-	if db.First(&node, "group_id = ? AND uid = ?", g.ID, c.GetHeader("X-Node-UID")).Error != nil {
+	if uid == "" {
 		fail(c, 404, "节点尚未同步过")
+		return
+	}
+	err := db.WithContext(c.Request.Context()).First(&node, "group_id = ? AND uid = ?", g.ID, uid).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, 404, "节点尚未同步过")
+		return
+	}
+	if nodeDBFail(c, err) {
+		return
+	}
+	if probe != "" {
+		// Test WebSocket forwarding without registering a second live session.
+		// The probe omits the normal UID, so stripped headers also fail closed.
+		if !moveTarget(currentAddress(), node.ID, c.Request.Host) && !backupWSTarget(c.GetHeader("X-Node-Check-Mode"), c.Request.Host) {
+			c.Status(403)
+			return
+		}
+		if ws, err := upgrader.Upgrade(c.Writer, c.Request, nil); err == nil {
+			defer ws.Close()
+			ws.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			_ = ws.WriteJSON(ctlMsg{T: "origin_ready"})
+		}
 		return
 	}
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
@@ -142,7 +205,7 @@ func handleNodeWS(c *gin.Context) {
 	}
 	defer ws.Close()
 	ws.SetReadLimit(1 << 20)
-	nc := &nodeConn{wsPeer: wsPeer{ws: ws}, nodeID: node.ID, groupID: g.ID, terms: map[string]*wsPeer{}}
+	nc := &nodeConn{wsPeer: wsPeer{ws: ws}, nodeID: node.ID, groupID: g.ID, panelHost: c.Request.Host, terms: map[string]*wsPeer{}}
 	if service := c.GetHeader("X-Node-Service"); serviceNameRE.MatchString(service) {
 		nc.serviceName = service
 	}
@@ -176,8 +239,38 @@ func handleNodeWS(c *gin.Context) {
 			return
 		}
 		switch m.T {
+		case "rollout_ack":
+			if getNodeConnection(node.ID) == nc {
+				if err := receiveRolloutAck(db, nc, m, time.Now().Unix()); err != nil {
+					log.Printf("节点 #%d 升级回执保存失败: %v", node.ID, err)
+				}
+			}
+		case "service", "service_ack":
+			if getNodeConnection(node.ID) == nc {
+				if err := receiveService(db, nc, m, time.Now().Unix()); err != nil {
+					log.Printf("保存节点 #%d 运维回报失败: %v", node.ID, err)
+				}
+			}
+		case "routes":
+			if getNodeConnection(node.ID) == nc {
+				if l := updateRouteLive(node.ID, m.Routes, m.Truncated); l != nil && len(l.globalRules) > 0 {
+					now := time.Now()
+					decisions.accept(node.ID, l, m.Decisions, now)
+					hints, ttl := scheduleSnapshot.Load().hints(node.ID, l, now)
+					if nc.send(ctlMsg{T: "global", Global: hints, GlobalTTL: ttl}) != nil {
+						return
+					}
+				}
+			}
 		case "ping":
-			nc.send(ctlMsg{T: "pong"})
+			// 规则每 20 秒同步，期间的已鉴权心跳也计为在线。同步刚刷新过时避免额外写盘。
+			now := time.Now()
+			if err := db.Model(&Node{}).Where("id = ? AND group_id = ? AND last_seen < ?", node.ID, g.ID, now.Add(-8*time.Second)).UpdateColumn("last_seen", now).Error; err != nil {
+				return // 不在面板写库失效后继续确认心跳，节点应尽快重连。
+			}
+			if err := nc.send(ctlMsg{T: "pong"}); err != nil {
+				return
+			}
 		case "out":
 			if b := nc.term(m.SID); b != nil {
 				b.send(ctlMsg{T: "out", D: m.D})
@@ -287,6 +380,10 @@ func handleDiagnose(c *gin.Context) {
 	if r == nil {
 		return
 	}
+	if r.TLSUnsupported {
+		fail(c, 400, unsupportedTLSMessage)
+		return
+	}
 	hubMu.Lock()
 	var conns []*nodeConn
 	for _, nc := range hub {
@@ -343,17 +440,4 @@ func handleDiagnose(c *gin.Context) {
 		}
 	}
 	c.JSON(200, gin.H{"nodes": out})
-}
-
-// handleAdminUpgradeNode 让节点从面板下载最新的节点端并重启。
-func handleAdminUpgradeNode(c *gin.Context) {
-	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	hubMu.Lock()
-	nc := hub[uint(id)]
-	hubMu.Unlock()
-	if nc == nil || nc.send(ctlMsg{T: "upgrade"}) != nil {
-		fail(c, 400, "节点不在线，无法下发升级")
-		return
-	}
-	c.JSON(200, gin.H{"ok": true})
 }

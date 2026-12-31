@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -31,45 +33,107 @@ func readLine(c io.Reader, max int) (string, error) {
 
 type closeWriter interface{ CloseWrite() error }
 
+func startSession(counter *atomic.Int64) {
+	admissionMu.Lock()
+	counter.Add(1)
+	admissionMu.Unlock()
+}
+
 // relay 在两条连接之间双向转发并统计流量，直到两个方向都结束。
 // client -> up 算上行，lims 里的限速器按方向分别生效。
 func relay(client, up net.Conn, rule uint, lims []*limPair) {
 	relayCounted(client, up, rule, lims, &tcpConns)
 }
 
-// relayCounted 同 relay，连接数记在 counter 上（链式出口中间一跳转交 UDP 流量时记到 UDP 上）。
-func relayCounted(client, up net.Conn, rule uint, lims []*limPair, counter *atomic.Int64) {
-	counter.Add(1)
-	defer counter.Add(-1)
-	var wg sync.WaitGroup
-	pipe := func(dst, src net.Conn, isUp bool) {
-		defer wg.Done()
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := src.Read(buf)
-			if n > 0 {
-				for _, l := range lims {
-					l.dir(isUp).wait(n)
-				}
-				if _, werr := dst.Write(buf[:n]); werr != nil {
-					break
-				}
-				addTraffic(rule, int64(n))
+// 读握手行时一次读取多个字节。若同一次读还收到了 payload，保留读取器交给下游。
+// 1024 字节含换行，和原有服务端报文上限一致。
+var headerReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 1024) }}
+
+func readTunnelHeader(c net.Conn) (string, net.Conn, error) {
+	r := headerReaders.Get().(*bufio.Reader)
+	r.Reset(c)
+	raw, err := r.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		err = errLineTooLong
+	}
+	var line string
+	if err == nil {
+		line = string(raw[:len(raw)-1])
+		if r.Buffered() > 0 {
+			return line, &peekConn{c, r}, nil
+		}
+	}
+	r.Reset(nil)
+	headerReaders.Put(r)
+	return line, c, err
+}
+
+// 成功响应恒为三个字节。只取到换行，后续同包的服务端首帧仍由业务读取。
+func readTunnelReply(c net.Conn, max int) (string, error) {
+	var first [3]byte
+	if _, err := io.ReadFull(c, first[:]); err != nil {
+		return "", err
+	}
+	if first == [3]byte{'O', 'K', '\n'} {
+		return "OK", nil
+	}
+	if bytes.IndexByte(first[:], '\n') >= 0 {
+		return "", errors.New("隧道回复无效")
+	}
+	rest, err := readLine(c, max-len(first))
+	if err != nil {
+		return "", err
+	}
+	return string(first[:]) + rest, nil
+}
+
+var relayBuffers = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+
+// 正常 EOF 只关闭写方向，以便请求发完后还能接收完整响应。
+// 写失败、重置等硬错误必须唤醒另一侧，包括 Close 仅为半关闭的复用流。
+func relayPipe(dst, src net.Conn, rule uint, lims []*limPair, up bool) {
+	buf := relayBuffers.Get().(*[32 * 1024]byte)
+	defer relayBuffers.Put(buf)
+	for {
+		n, err := src.Read(buf[:])
+		if n > 0 {
+			for _, l := range lims {
+				l.dir(up).wait(n)
 			}
-			if err != nil {
+			wrote, writeErr := dst.Write(buf[:n])
+			if wrote > 0 {
+				addTraffic(rule, int64(wrote))
+			}
+			if writeErr != nil || wrote != n {
 				break
 			}
 		}
-		// 半关闭：告诉对端这个方向没有数据了，另一个方向继续
-		if cw, ok := dst.(closeWriter); ok {
-			cw.CloseWrite()
-		} else {
-			dst.Close()
+		if err == io.EOF {
+			if cw, ok := dst.(closeWriter); ok {
+				if cw.CloseWrite() == nil {
+					return
+				}
+			} else if dst.Close() == nil {
+				return
+			}
+			break
+		}
+		if err != nil {
+			break
 		}
 	}
-	wg.Add(2)
-	go pipe(up, client, true)
-	go pipe(client, up, false)
+	dst.SetReadDeadline(time.Now())
+	src.Close()
+	dst.Close()
+}
+
+// 链式出口中间一跳转交 UDP 流量时使用 UDP 计数。
+func relayCounted(client, up net.Conn, rule uint, lims []*limPair, counter *atomic.Int64) {
+	startSession(counter)
+	defer counter.Add(-1)
+	var wg sync.WaitGroup
+	wg.Go(func() { relayPipe(up, client, rule, lims, true) })
+	relayPipe(client, up, rule, lims, false)
 	wg.Wait()
 	client.Close()
 	up.Close()

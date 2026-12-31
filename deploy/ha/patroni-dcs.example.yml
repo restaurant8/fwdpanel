@@ -1,0 +1,13 @@
+# 仅列出新集群 bootstrap.dcs 片段。节点名、TLS、认证、数据路径与 etcd3 成员在各台独立配置。
+bootstrap:
+  dcs:
+    ttl: 12
+    loop_wait: 2
+    retry_timeout: 3
+    synchronous_mode: true
+    synchronous_mode_strict: true
+    synchronous_node_count: 1
+    postgresql:
+      use_slots: true
+      parameters:
+        synchronous_commit: "on"

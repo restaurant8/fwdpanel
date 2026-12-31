@@ -1,39 +1,44 @@
+import { NodeSetup } from '../../components/NodeSetup'
+import { Reorder } from '../../components/Reorder'
 import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
-  App as AntApp, Button, Card, Drawer, Dropdown, FloatButton, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag,
+  App as AntApp, Button, Card, Drawer, FloatButton, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag,
   Tooltip, Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
-  BugOutlined, CloudDownloadOutlined, CopyOutlined, DeleteOutlined, DisconnectOutlined, EditOutlined, FileAddOutlined,
-  FireOutlined, FolderAddOutlined, HolderOutlined, MinusCircleOutlined, PlusOutlined, SettingOutlined, SyncOutlined,
+  DeleteOutlined, DisconnectOutlined, EditOutlined, FileAddOutlined,
+  FireOutlined, FolderAddOutlined, MinusCircleOutlined, PlusOutlined, SettingOutlined, SyncOutlined,
 } from '@ant-design/icons'
 import { AdminGroup, api, directPolicyText, GroupType, groupTypeText, useKV } from '../../api'
-import { copyText, errMsg, fmtGiB, parseIds } from '../../util'
+import { useAuth } from '../../App'
+import { errMsg, fmtGiB, parseIds, remoteHTTPPanel } from '../../util'
 import { Field } from '../../components/ui'
+import { groupSchedule } from '../../components/schedules'
+import { schedulingLink } from './schedulingMetrics'
 import GroupAdvanced from './GroupAdvanced'
 
 interface Draft {
   id?: number; name: string; ugs: string; ratio: number; type?: GroupType; note: string; hide_in_status: number
-  out_limit: string; connect_addr: string; port_range: string; direct_policy: number; udp_smart_bind: boolean
+  split_out_policy: boolean; out_limit: string; connect_addr: string; port_range: string; direct_policy: number; udp_smart_bind: boolean
   in_limit: string; tunnel_proto?: string; offline_drain: number; failover_group_id: number; hops: (number | undefined)[]
   showHops: boolean
 }
 const blank: Draft = {
-  name: '', ugs: '', ratio: 0, note: '', hide_in_status: 0, out_limit: '', connect_addr: '', port_range: '', direct_policy: 0,
+  name: '', ugs: '', ratio: 0, note: '', hide_in_status: 0, split_out_policy: true, out_limit: '', connect_addr: '', port_range: '', direct_policy: 0,
   udp_smart_bind: false, in_limit: '', offline_drain: 60, failover_group_id: 0, hops: [], showHops: false,
 }
 const hideOpts = ['不隐藏', '对非管理员用户隐藏', '对所有用户隐藏'].map((label, value) => ({ value, label }))
-const archs = ['linux_amd64', 'linux_amd64v3', 'linux_arm64']
 
 export default function AdminDeviceGroups() {
   const { message, modal } = AntApp.useApp()
+  const { site } = useAuth()
   const [groups, setGroups] = useState<AdminGroup[]>([])
   const [loading, setLoading] = useState(true)
   const [selected, setSelected] = useState<number[]>([])
   const [d, setD] = useState<Draft | null>(null)
   const [adv, setAdv] = useState<AdminGroup | null>(null)
-  const [offline, setOffline] = useState<AdminGroup | null>(null)
   // 设备组分组：只用于在这个页面里整理和筛选
   const cats = useKV<{ id: number; name: string }[]>('dg_cats', [])
   const [cat, setCat] = useState<number | 'all'>('all')
@@ -45,7 +50,7 @@ export default function AdminDeviceGroups() {
 
   const load = useCallback(async () => {
     try {
-      setGroups([...(await api<AdminGroup[]>('GET', '/admin/groups'))].reverse())
+      setGroups(await api<AdminGroup[]>('GET', '/admin/groups'))
     } catch (e) {
       message.error(errMsg(e))
     } finally {
@@ -67,7 +72,7 @@ export default function AdminDeviceGroups() {
   const edit = (g: AdminGroup) =>
     setD({
       ...blank, id: g.id, name: g.name, ugs: g.allow_groups.join(','), ratio: g.ratio, type: g.type, note: g.note,
-      hide_in_status: g.hide_in_status, out_limit: g.out_limit, connect_addr: g.connect_addr, port_range: g.port_range,
+      hide_in_status: g.hide_in_status, split_out_policy:g.split_out_policy, out_limit: g.out_limit, connect_addr: g.connect_addr, port_range: g.port_range,
       direct_policy: g.direct_policy, udp_smart_bind: g.udp_smart_bind, in_limit: g.in_limit,
       tunnel_proto: g.tunnel_proto || undefined, offline_drain: g.offline_drain, failover_group_id: g.failover_group_id,
       hops: g.hops, showHops: g.type === 'chain',
@@ -75,58 +80,29 @@ export default function AdminDeviceGroups() {
   const save = () => {
     if (!d) return
     if (!d.type) return message.error('请选择类型')
-    if (d.type === 'chain' && d.hops.some((h) => !h)) return message.error('请为每一跳选择出口')
+    if (d.type === 'chain' && (d.hops.length < 2 || d.hops.some((h) => !h))) return message.error('请配置 2 至 3 跳，并为每一跳选择出口')
     const body = {
       name: d.name, type: d.type, ratio: d.ratio, note: d.note, allow_groups: parseIds(d.ugs), hide_in_status: d.hide_in_status,
-      out_limit: d.out_limit, connect_addr: d.connect_addr, port_range: d.port_range, direct_policy: d.direct_policy,
+      split_out_policy:d.split_out_policy, out_limit: d.out_limit, connect_addr: d.connect_addr, port_range: d.port_range, direct_policy: d.direct_policy,
       udp_smart_bind: d.udp_smart_bind, in_limit: d.in_limit, tunnel_proto: d.tunnel_proto ?? '', offline_drain: d.offline_drain,
       failover_group_id: d.failover_group_id, hops: d.hops,
     }
     run(() => (d.id ? api('PUT', `/admin/groups/${d.id}`, body) : api('POST', '/admin/groups', body)).then(() => setD(null)), '保存成功')
   }
 
-  // ---------- 对接 ----------
-  const origin = window.location.origin
-  const installCmd = (g: AdminGroup) => `bash <(curl -fLSs ${origin}/download/install.sh) -panel ${origin} -token ${g.token}`
-  // 复制安装命令；浏览器不让复制时，把命令显示出来让用户手动复制
-  const copyCmd = (g: AdminGroup) =>
-    copyText(installCmd(g)).then(
-      () => void message.success('安装命令已复制，到节点机器上以 root 运行即可'),
-      () =>
-        void modal.info({
-          title: '请手动复制下面的安装命令', width: 640,
-          content: (
-            <>
-              <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', userSelect: 'all', background: 'rgba(150,150,150,0.12)', padding: 10, borderRadius: 6 }}>{installCmd(g)}</pre>
-              到节点机器上以 root 运行即可。
-            </>
-          ),
-        }),
-    )
-  const connectMenu = (g: AdminGroup) => ({
-    items: [
-      { key: 'h', label: `${g.name} (#${g.id})`, disabled: true },
-      { key: 'a', icon: <CopyOutlined />, label: '复制在线安装命令 (自动探测线路)', onClick: () => copyCmd(g) },
-      { key: 'b', icon: <CopyOutlined />, label: '复制在线安装命令 (海外主线路)', onClick: () => copyCmd(g) },
-      { key: 'c', icon: <CloudDownloadOutlined />, label: '离线部署', onClick: () => setOffline(g) },
-      {
-        key: 'd', icon: <BugOutlined />, label: '查看节点配置 (调试用)',
-        onClick: () =>
-          modal.info({
-            title: `${g.name} (#${g.id})`, width: 560,
-            content: <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{JSON.stringify({ panel: origin, token: g.token, type: g.type, tunnel_port: g.tunnel_port || undefined }, null, 2)}</pre>,
-          }),
-      },
-    ],
-  })
-
   const typeLabel = (g: AdminGroup) =>
     g.type === 'in' && g.direct_policy > 0 ? `入口(${g.direct_policy === 1 ? '可选' : '强制'}直出)` : groupTypeText[g.type]
   const outOpts = (exceptId?: number) =>
     groups.filter((g) => g.type === 'out' && g.id !== exceptId).map((g) => ({ value: g.id, label: `${g.name} (#${g.id})` }))
 
+  const visible = cat === 'all' ? groups : groups.filter((g) => (g.cat_id || 0) === cat)
+  const saveOrder = (rows: AdminGroup[]) => {
+    let i = 0
+    const next = groups.map((g) => visible.includes(g) ? rows[i++] : g)
+    run(() => api('PUT', '/admin/kv/device_order', next.map((g) => g.id)))
+  }
   const columns: ColumnsType<AdminGroup> = [
-    { title: '排序', render: () => <HolderOutlined style={{ cursor: 'grab', color: '#999' }} /> },
+    { title: '排序', render: (_, row) => <Reorder name="devicegroups" rows={visible} row={row} onMove={saveOrder} /> },
     {
       title: '名称',
       render: (_, g) => (
@@ -138,6 +114,8 @@ export default function AdminDeviceGroups() {
     },
     { title: '用户组 ID', render: (_, g) => g.allow_groups.join(',') },
     { title: '类型', render: (_, g) => typeLabel(g) },
+    { title: '调度策略', render: (_, g) => g.type === 'out'
+      ? <Link to={schedulingLink({ group_id: g.id })}>{groupSchedule(g.config)}</Link> : '—' },
     { title: '连接地址(仅入口展示用)', dataIndex: 'connect_addr', render: (t: string) => <span style={{ whiteSpace: 'pre-wrap' }}>{t}</span> },
     { title: '倍率', dataIndex: 'ratio' },
     { title: '已用流量', dataIndex: 'traffic_used', render: fmtGiB },
@@ -147,9 +125,7 @@ export default function AdminDeviceGroups() {
       title: '操作',
       render: (_, g) => (
         <Space>
-          {g.type !== 'chain' && (
-            <Dropdown menu={connectMenu(g)} trigger={['click']}><Button>对 接</Button></Dropdown>
-          )}
+          {g.type !== 'chain' && <NodeSetup group={g} />}
           {g.type !== 'chain' && (
             <Popconfirm title="重置后旧 token 立即失效，已对接的节点需要重新对接。确定？" onConfirm={() => run(() => api('POST', `/admin/groups/${g.id}/token`), 'token 已重置')}>
               <Tooltip title="重置 token"><Button icon={<DisconnectOutlined />} /></Tooltip>
@@ -181,6 +157,7 @@ export default function AdminDeviceGroups() {
         >
           清空流量
         </Button>
+        <Button icon={<FolderAddOutlined />} onClick={() => selected.length ? setMoveTo(0) : message.info('请先勾选设备组')}>分组</Button>
         <Button icon={<SyncOutlined />} onClick={() => { setLoading(true); load() }}>刷新</Button>
         <Button size="small" type="dashed" icon={<SettingOutlined />} onClick={() => setCatsOpen(true)}>管理分组</Button>
         <span>
@@ -192,7 +169,7 @@ export default function AdminDeviceGroups() {
         </span>
       </Space>
       <Table
-        rowKey="id" loading={loading} dataSource={cat === 'all' ? groups : groups.filter((g) => (g.cat_id || 0) === cat)} columns={columns} pagination={false} scroll={{ x: 'max-content' }}
+        rowKey="id" loading={loading} dataSource={visible} columns={columns} pagination={false} scroll={{ x: 'max-content' }}
         rowSelection={{ selectedRowKeys: selected, onChange: (k) => setSelected(k as number[]) }}
       />
 
@@ -208,13 +185,17 @@ export default function AdminDeviceGroups() {
             )}
             <Field label="类型">
               <Select
-                style={{ width: '100%' }} disabled={!!d.id} value={t} onChange={(v) => set({ type: v, showHops: false })}
+                style={{ width: '100%' }} disabled={!!d.id} value={t}
+                onChange={(v) => set({ type: v, showHops: false, tunnel_proto: v === 'out' ? 'tls_simple' : undefined })}
                 options={(Object.keys(groupTypeText) as GroupType[]).map((k) => ({ value: k, label: groupTypeText[k] }))}
               />
             </Field>
             {t === 'in' && (
               <>
-                <Field label="限制出口" tip={<>只允许使用这些出口组，填出口组 ID，多个用逗号分隔；留空不限制。填一个不存在的 ID 相当于不允许任何出口。</>}>
+                {d.id && <Field inline label="新版出口限制" tip="旧版会把禁止单端解释为禁止直出，数字列表也限制自带出口。切换前请核对入口直出策略。">
+                  <Switch checked={d.split_out_policy} onChange={(v) => set({ split_out_policy: v })}/>
+                </Field>}
+                <Field label="限制出口" tip={d.split_out_policy ? '站点出口 ID 用逗号分隔。加入「禁止单端」可禁用用户自带出口，直出独立设置。' : '旧版规则中「禁止单端」限制入口直出，数字列表限制所有出口。'}>
                   <Input value={d.out_limit} onChange={(e) => set({ out_limit: e.target.value })} />
                 </Field>
                 <Field label="连接地址" tip="展示给用户看的入口地址（域名或 IP），一行一个。只用于展示，不影响转发。">
@@ -226,7 +207,7 @@ export default function AdminDeviceGroups() {
                 <Field inline label="直接转发 / 入口直出策略" tip="禁止：必须选择出口；可选：可以直接转发，也可以选出口；强制：只能直接转发。">
                   <Select style={{ width: 184, textAlign: 'left' }} value={d.direct_policy} onChange={(v) => set({ direct_policy: v })} options={directPolicyText.map((label, value) => ({ value, label }))} />
                 </Field>
-                <Field inline label="UDP 智能绑定 (源进源出)" tip="多 IP 机器上让 UDP 回包从收到请求的那个 IP 发出。目前只保存，尚未生效。">
+                <Field inline label="UDP 智能绑定 (源进源出)" tip="多 IP 机器按本机地址分别监听，使回包从收到请求的 IP 发出。配置 BIND_INBOUND 时优先按指定地址监听。">
                   <Switch checked={d.udp_smart_bind} onChange={(v) => set({ udp_smart_bind: v })} />
                 </Field>
               </>
@@ -238,13 +219,19 @@ export default function AdminDeviceGroups() {
             )}
             {t === 'out' && (
               <>
-                <Field label="协议" tip="入口连接本组出口时使用的隧道协议。tls_simple 加密；ws 和 http 不加密（http 目前与 ws 的传输方式相同）。">
-                  <Select style={{ width: '100%' }} value={d.tunnel_proto} onChange={(v) => set({ tunnel_proto: v })} options={['ws', 'http', 'tls_simple'].map((v) => ({ value: v, label: v }))} />
+                <Field label="协议" tip="tls_simple 使用 TLS 1.3 双向认证。请先升级面板和两端节点，远程面板需要 HTTPS。Direct、WS 和 HTTP CONNECT 不加密载荷。">
+                  <Select style={{ width: '100%' }} value={d.tunnel_proto} onChange={(v) => set({ tunnel_proto: v })} options={[
+                    { value: 'tls_simple', label: 'tls_simple · 双向 TLS 加密（推荐）' },
+                    ...['ws', 'http', 'direct'].map(v => ({ value: v, label: v })),
+                  ]} />
+                  {d.tunnel_proto === 'tls_simple' && remoteHTTPPanel(site.node_base_url || window.location.origin) && (
+                    <Typography.Text type="warning">当前节点通信地址使用明文 HTTP，远程节点无法验证 TLS 身份。请先在站点设置中配置可用的 HTTPS 地址。</Typography.Text>
+                  )}
                 </Field>
-                <Field label="负载下线" tip="目前只保存，尚未生效。">
-                  <InputNumber style={{ width: '100%' }} min={0} precision={0} addonAfter="秒" value={d.offline_drain} onChange={(v) => set({ offline_drain: v ?? 0 })} />
+                <Field label="负载下线" tip="出口未联系面板超过此时长后会从负载中移除。旧设置为 0 时沿用全局超时。">
+                  <InputNumber style={{ width: '100%' }} min={20} max={2147483647} precision={0} addonAfter="秒" value={d.offline_drain} onChange={(v) => set({ offline_drain: v ?? 0 })} />
                 </Field>
-                <Field label="故障转移组">
+                <Field label="故障转移组" tip="使用双向 TLS 的流量仅切换到同样支持双向 TLS 的备用组。">
                   <Select style={{ width: '100%' }} value={d.failover_group_id} onChange={(v) => set({ failover_group_id: v })} options={[{ value: 0, label: '无 (#0)' }, ...outOpts(d.id)]} />
                 </Field>
               </>
@@ -323,21 +310,6 @@ export default function AdminDeviceGroups() {
           添 加
         </Button>
       </Drawer>
-
-      <Modal title="离线部署" open={!!offline} onCancel={() => setOffline(null)} footer={null} width={600}>
-        {offline && (
-          <>
-            <p>请按机器的架构下载合适的包：</p>
-            {archs.map((a) => (
-              <div key={a}><a href={`/download/nodeclient_${a}.tar.gz`}>nodeclient_{a}.tar.gz</a></div>
-            ))}
-            <p style={{ marginTop: 16 }}>把包传到节点机器上（例如用 SFTP），然后以 root 运行（把文件名换成你下载的那个）：</p>
-            <Typography.Paragraph copyable={{ text: `tar xzf nodeclient_linux_amd64.tar.gz && bash nodeclient_pkg/install.sh -panel ${origin} -token ${offline.token}` }}>
-              <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', margin: 0 }}>tar xzf nodeclient_linux_amd64.tar.gz && bash nodeclient_pkg/install.sh -panel {origin} -token {offline.token}</pre>
-            </Typography.Paragraph>
-          </>
-        )}
-      </Modal>
     </Card>
   )
 }

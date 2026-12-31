@@ -42,6 +42,15 @@ func withoutPendingUninstall(q *gorm.DB) *gorm.DB {
 }
 
 func reserveUninstall(job *NodeUninstall) (bool, error) {
+	serviceMu.Lock()
+	defer serviceMu.Unlock()
+	var running int64
+	if err := db.Model(&RolloutItem{}).Where("node_id = ? AND state IN ?", job.NodeID, openSteps).Count(&running).Error; err != nil || running != 0 {
+		return false, err
+	}
+	if err := db.Model(&ServiceJob{}).Where("node_id = ? AND state IN ?", job.NodeID, []string{"pending", "accepted"}).Count(&running).Error; err != nil || running != 0 {
+		return false, err
+	}
 	uninstallMu.Lock()
 	defer uninstallMu.Unlock()
 	var existing NodeUninstall
@@ -99,7 +108,7 @@ func handleAdminUninstallNode(c *gin.Context) {
 		return
 	}
 	if !ok {
-		fail(c, 409, "这个节点已有卸载任务")
+		fail(c, 409, "这个节点正在执行维护或批量任务")
 		return
 	}
 	if err := nc.send(ctlMsg{T: "uninstall", Token: token, ServiceName: nc.serviceName}); err != nil {

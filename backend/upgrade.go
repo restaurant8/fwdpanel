@@ -224,21 +224,3 @@ func downloadPanel(tag string) (string, error) {
 	}
 	return exe, nil
 }
-
-// handleAdminUpgradeAllNodes 让所有在线、版本与面板内置版本不同的节点升级。
-func handleAdminUpgradeAllNodes(c *gin.Context) {
-	var nodes []Node
-	db.Where("version <> ?", nodeVersion).Find(&nodes)
-	sent, offline := 0, 0
-	for i := range nodes {
-		hubMu.Lock()
-		nc := hub[nodes[i].ID]
-		hubMu.Unlock()
-		if !nodes[i].online() || nc == nil || nc.send(ctlMsg{T: "upgrade"}) != nil {
-			offline++
-			continue
-		}
-		sent++
-	}
-	c.JSON(200, gin.H{"sent": sent, "offline": offline})
-}
