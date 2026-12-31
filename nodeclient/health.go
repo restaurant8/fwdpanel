@@ -121,6 +121,7 @@ var (
 type egressState struct {
 	fails                int
 	downUntil, nextCheck time.Time
+	lastOK, slowUntil    time.Time
 	checking             bool
 }
 
@@ -155,10 +156,15 @@ func egressFail(addr string, maxFail int, timeout time.Duration) {
 	}
 }
 
+// 调用方持有 healthMu。
+func (s *egressState) success(now time.Time) {
+	s.fails, s.downUntil, s.slowUntil, s.lastOK = 0, time.Time{}, time.Time{}, now
+}
+
 func egressOK(addr string) {
 	healthMu.Lock()
 	if s := healthState[addr]; s != nil {
-		s.fails, s.downUntil = 0, time.Time{}
+		s.success(time.Now())
 	}
 	healthMu.Unlock()
 }

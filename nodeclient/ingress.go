@@ -112,10 +112,13 @@ func (in *ingress) applyListeners(rules []ruleCfg) {
 			l.pcs = nil
 			l.udpHosts = udpHosts
 		}
-		l.cfg.Store(c)
-		l.lims(c) // 把最新的限速值推给已有连接
+		// 发布独立的只读副本，让在途连接和新的规则更新共享同一组速率桶。
+		current := *c
+		current.limits = bindLimits(c)
+		l.cfg.Store(&current)
 		l.listen()
 	}
+	trimLimits(want)
 }
 
 func (in *ingress) statuses() map[uint]ruleStatus {
@@ -130,7 +133,10 @@ func (in *ingress) statuses() map[uint]ruleStatus {
 
 // lims 返回这条规则适用的限速器：用户级（该用户所有规则共享）和规则级。
 func (l *ruleListener) lims(cfg *ruleCfg) []*limPair {
-	return []*limPair{limiter("user", cfg.UserID, cfg.UserSpeed), limiter("rule", cfg.ID, cfg.RuleSpeed)}
+	if cfg.limits != nil {
+		return cfg.limits
+	}
+	return bindLimits(cfg)
 }
 
 // 独立的 UDP 套接字将回包绑定在收到请求的本机地址。显式 BIND_INBOUND 优先。
@@ -416,11 +422,12 @@ func (l *ruleListener) admit(cfg *ruleCfg, ip string) (func(), bool) {
 // targetOrder 按负载均衡策略给出本次连接尝试目标的顺序，前一个失败则换下一个。
 func (l *ruleListener) targetOrder(cfg *ruleCfg, ip string) []string {
 	n := len(cfg.Targets)
+	if n < 2 || cfg.LB == "failover" {
+		// 两种情况都按下发顺序只读遍历，无需为每个连接复制列表。
+		return cfg.Targets
+	}
 	out := make([]string, n)
 	copy(out, cfg.Targets)
-	if n < 2 {
-		return out
-	}
 	switch cfg.LB {
 	case "ip_hash":
 		h := fnv.New32a()
@@ -434,7 +441,6 @@ func (l *ruleListener) targetOrder(cfg *ruleCfg, ip string) []string {
 		l.loadMu.Lock()
 		sort.SliceStable(out, func(i, j int) bool { return l.loads[out[i]] < l.loads[out[j]] })
 		l.loadMu.Unlock()
-	case "failover": // 始终优先第一个
 	case "random":
 		rand.Shuffle(n, func(i, j int) { out[i], out[j] = out[j], out[i] })
 	default: // roundrobin
@@ -490,6 +496,10 @@ func dialTarget(cfg *ruleCfg, target, src, dst string) (net.Conn, error) {
 }
 
 func (l *ruleListener) connect(cfg *ruleCfg, src, dst string) (net.Conn, func(), error) {
+	if cfg.Out == nil && cfg.LB == "failover" && len(cfg.Targets) > 1 && !cfg.OriginTLS && cfg.SendPP == 0 {
+		c, err := connectStandby(cfg, dialOutContext, standbyDelay)
+		return c, nil, err
+	}
 	var lastErr error = errors.New("没有可用的目标")
 	ip, _, _ := net.SplitHostPort(src)
 	for _, target := range l.targetOrder(cfg, ip) {

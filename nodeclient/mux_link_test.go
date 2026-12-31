@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -55,6 +56,62 @@ func checkMuxIdleNow(t *testing.T, e *muxEntry) {
 	e.trimIdle()
 }
 
+func TestMuxSharedSpillDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer peer.Close()
+		link, err := newMuxLink(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer link.Close()
+		// 模拟一条活跃大流，补充拨号仍未完成。
+		link.opening.Store(1)
+		link.wire.record(&link.wire.out, 256<<10)
+		dial := &muxDial{started: time.Now(), done: make(chan struct{})}
+		entry := &muxEntry{links: []*muxLink{link}, dial: dial}
+		waiting := func() int {
+			entry.mu.Lock()
+			defer entry.mu.Unlock()
+			return dial.waiting
+		}
+		const count = 16
+		result := make(chan *muxLink, count)
+		join := func() {
+			s, err := entry.session(t.Context(), nil, routeKey{})
+			if err != nil {
+				t.Error(err)
+			}
+			result <- s
+		}
+		go join()
+		synctest.Wait()
+		time.Sleep(muxSpillWait / 2)
+		for range count - 1 {
+			go join()
+		}
+		synctest.Wait()
+		if len(result) != 0 || waiting() != count {
+			t.Fatal("spill waiters did not share the dial")
+		}
+		time.Sleep(muxSpillWait / 2)
+		synctest.Wait()
+		if len(result) != count || waiting() != 0 {
+			t.Fatal("late callers extended the shared spill wait")
+		}
+		for range count {
+			if <-result != link {
+				t.Fatal("lost the original connection")
+			}
+		}
+		start := time.Now()
+		join()
+		if <-result != link || !time.Now().Equal(start) {
+			t.Fatal("spent an additional spill wait")
+		}
+	})
+}
+
 func TestMuxBulkIsolationAndIdle(t *testing.T) {
 	o, h, entry, _ := muxFixture(t)
 	long, first := openMuxTest(t, o, h)
@@ -74,7 +131,7 @@ func TestMuxBulkIsolationAndIdle(t *testing.T) {
 		awaitMux(t, "extra connection", func() bool {
 			entry.mu.Lock()
 			defer entry.mu.Unlock()
-			return entry.extra != nil
+			return len(entry.links) >= 2
 		})
 		short, other = openMuxTest(t, o, h)
 	}
@@ -110,9 +167,9 @@ func TestMuxConcurrentBoundAndConfigDrain(t *testing.T) {
 	awaitMux(t, "concurrency did not activate second session", func() bool {
 		entry.mu.Lock()
 		defer entry.mu.Unlock()
-		return entry.extra != nil
+		return len(entry.links) >= 2
 	})
-	first, second := entry.s.Session, entry.extra.Session
+	first, second := entry.links[0].Session, entry.links[1].Session
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(func() {
@@ -179,7 +236,7 @@ func TestMuxCancelBlockedSYN(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := &muxLink{Session: session, wire: wire, openSlots: make(chan struct{}, muxMaxOpening)}
-	e := &muxEntry{s: link}
+	e := &muxEntry{links: []*muxLink{link}}
 	e.refs.Store(1)
 	defer e.release()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -223,4 +280,73 @@ func TestMuxCancelBlockedSYN(t *testing.T) {
 	if session.IsClosed() {
 		t.Fatal("canceled stream closed the physical connection")
 	}
+}
+
+func TestMuxWarmBeforeNextSmallStream(t *testing.T) {
+	out, h, entry, _ := muxFixture(t)
+	c, s := openMuxTest(t, out, h)
+	defer c.Close()
+	payload := bytes.Repeat([]byte("bulk"), 128<<10)
+	for range 6 {
+		roundTripTunnel(t, c, payload)
+	}
+	awaitMux(t, "prewarmed transport", func() bool {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return len(entry.links) >= 2
+	})
+	next, other := openMuxTest(t, out, h)
+	defer next.Close()
+	if s == other {
+		t.Fatal("first short stream sent down busy path")
+	}
+	roundTripTunnel(t, next, []byte("small"))
+}
+
+func TestMuxBothBusyIsolationAndBound(t *testing.T) {
+	out, h, entry, _ := muxFixture(t)
+	count := func() int { entry.mu.Lock(); defer entry.mu.Unlock(); return len(entry.links) }
+	// 将检测窗口与本机的实际拷贝速度分离，保证慢速竞态检测下也覆盖相同分支。
+	markHeavy := func(n int) {
+		entry.mu.Lock()
+		wire := entry.links[n].wire
+		entry.mu.Unlock()
+		var window muxWindow
+		wire.record(&window, 2<<20)
+	}
+	a, first := openMuxTest(t, out, h)
+	markHeavy(0)
+	awaitMux(t, "missing spare", func() bool { return count() == 2 })
+	b, second := openMuxTest(t, out, h)
+	if first == second {
+		t.Fatal("busy primary selected")
+	}
+	markHeavy(0)
+	markHeavy(1)
+	awaitMux(t, "no spare for two busy transports", func() bool { return count() == 3 })
+	small, third := openMuxTest(t, out, h)
+	if first == third || second == third {
+		t.Fatal("short request assigned to a busy session")
+	}
+	roundTripTunnel(t, small, []byte("third"))
+	markHeavy(2)
+	for range 12 {
+		c, s := openMuxTest(t, out, h)
+		if s != first && s != second && s != third {
+			t.Fatal("unexpected fourth transport")
+		}
+		c.Close()
+	}
+	small.Close()
+	b.Close()
+	awaitMux(t, "streams didn't drain", func() bool { return second.NumStreams() == 0 && third.NumStreams() == 0 })
+	checkMuxIdleNow(t, entry)
+	if count() != 3 {
+		t.Fatal("early retirement")
+	}
+	checkMuxIdleNow(t, entry)
+	if count() != 1 || !second.IsClosed() || !third.IsClosed() {
+		t.Fatal("idle transports leaked")
+	}
+	roundTripTunnel(t, a, []byte("active"))
 }

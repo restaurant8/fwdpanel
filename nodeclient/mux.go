@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-// 连接复用：每个出口平时使用一条物理隧道，拥挤时按需补到两条。每个用户连接占一条流。
+// 连接复用：每个出口平时使用一条物理隧道，高并发时按需补到两条，两条同时持续传输大流量时最多三条。每个用户连接占一条流。
 // 这样新连接不用再做 TCP/TLS 握手。出口组的高级配置里 "mux": false 可以关闭。
 //
 // 复用连接建立时先发一行  MUX <时间戳> <签名>\n ，出口回 OK\n ，之后就是 yamux 会话；
@@ -76,7 +77,7 @@ func muxHandshake(c net.Conn, key string, deadline time.Time) error {
 type muxEntry struct {
 	refs     atomic.Int64
 	mu       sync.Mutex
-	s, extra *muxLink
+	links    []*muxLink
 	dial     *muxDial
 	failedAt time.Time
 	lastErr  error
@@ -98,14 +99,11 @@ func (e *muxEntry) release() {
 		e.trim.Stop()
 		e.trim = nil
 	}
-	first, second := e.s, e.extra
-	e.s, e.extra = nil, nil
+	links := e.links
+	e.links = nil
 	e.mu.Unlock()
-	if first != nil {
-		first.Close()
-	}
-	if second != nil {
-		second.Close()
+	for _, s := range links {
+		s.Close()
 	}
 }
 
@@ -116,30 +114,51 @@ func (e *muxEntry) reserveLocked(s *muxLink) *muxLink {
 	return s
 }
 
-func (e *muxEntry) bestLocked(now time.Time) (*muxLink, int) {
-	if e.s != nil && e.s.IsClosed() {
-		e.s, e.extra = e.extra, nil
-	}
-	if e.extra != nil && e.extra.IsClosed() {
-		e.extra = nil
-	}
-	if e.s == nil || e.s.IsClosed() {
-		return nil, 0
-	}
-	score := e.s.cost(now)
-	if e.extra != nil {
-		// 已有活跃连接时，避免新流在另一条久未收包的隧道上排队等 Ping。
-		alt := e.extra.cost(now)
-		stale := e.s.wire.live.stale(now)
-		if stale != e.extra.wire.live.stale(now) {
-			if stale {
-				return e.extra, alt
-			}
-		} else if alt < score {
-			return e.extra, alt
+// 仅持有同一路由的物理连接。忽略失败的开流所在连接，重试时也按活跃度和负载选路。
+func (e *muxEntry) bestExceptLocked(now time.Time, skip *muxLink) (*muxLink, int) {
+	e.links = slices.DeleteFunc(e.links, func(s *muxLink) bool { return s.IsClosed() })
+	var best *muxLink
+	var bestStale bool
+	var score int
+	for i, s := range e.links {
+		// 两条常用连接都忙或静默时，才把预备连接纳入日常选路。
+		if i == 2 && skip == nil && !bestStale && score < muxPressure {
+			break
+		}
+		if s == skip {
+			continue
+		}
+		cost := s.cost(now)
+		stale := s.wire.live.stale(now)
+		if best == nil || (!stale && bestStale) || (stale == bestStale && cost < score) {
+			best, score, bestStale = s, cost, stale
 		}
 	}
-	return e.s, score
+	return best, score
+}
+
+func (e *muxEntry) bestLocked(now time.Time) (*muxLink, int) {
+	return e.bestExceptLocked(now, nil)
+}
+
+// 普通并发只增至两条。已有两条连接各自有持续大流量时，才给后续小请求留出一条空闲通道。
+func (e *muxEntry) canExpandLocked(now time.Time) bool {
+	switch len(e.links) {
+	case 1:
+		return !now.Before(e.retryAt)
+	case 2:
+		if e.backoff != 0 && now.Before(e.retryAt) {
+			return false
+		}
+		t := int64(now.Sub(muxLiveClock))
+		for _, s := range e.links {
+			if t >= s.wire.heavyUntil.Load() || s.NumStreams() == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (e *muxEntry) ready() bool {
@@ -153,32 +172,28 @@ func (e *muxEntry) ready() bool {
 	return s != nil && score < muxPressure && !s.wire.live.stale(now)
 }
 
-// 仅双连接路由设定回收计时器。连续两次检查间完全未被使用才回收一条。
+// 只为多连接路由设定回收计时器。连续两次检查间完全未被使用才回收，保留一条。
 func (e *muxEntry) trimIdle() {
 	e.mu.Lock()
 	e.trim = nil
 	e.bestLocked(time.Now())
-	var retired *muxLink
-	if e.extra != nil {
-		for _, s := range []*muxLink{e.extra, e.s} {
-			free := s.opening.Load() == 0 && s.NumStreams() == 0
-			if free && s.idle {
-				retired = s
-				if s == e.s {
-					e.s = e.extra
-				}
-				e.extra = nil
-				break
-			}
+	var retired []*muxLink
+	for i := len(e.links) - 1; i >= 0 && len(e.links) > 1; i-- {
+		s := e.links[i]
+		free := s.opening.Load() == 0 && s.NumStreams() == 0
+		if free && s.idle {
+			retired = append(retired, s)
+			e.links = slices.Delete(e.links, i, i+1)
+		} else {
 			s.idle = free
 		}
-		if retired == nil {
-			e.trim = time.AfterFunc(muxIdleCheck, e.trimIdle)
-		}
+	}
+	if len(e.links) > 1 {
+		e.trim = time.AfterFunc(muxIdleCheck, e.trimIdle)
 	}
 	e.mu.Unlock()
-	if retired != nil {
-		retired.Close()
+	for _, s := range retired {
+		s.Close()
 	}
 }
 
@@ -189,6 +204,42 @@ type muxDial struct {
 	waiting int
 	err     error
 	counted atomic.Bool
+	spill   chan struct{}
+	timer   *time.Timer
+}
+
+// 仅保存标识。预热前重新检查当前配置，不使用已撤下的出口或旧的节点身份。
+type muxWarmup struct {
+	entry *muxEntry
+	id    routeKey
+}
+
+func (w *muxWarmup) start() {
+	healthMu.Lock()
+	r := routes[w.id]
+	if r == nil || r.mux != w.entry || !r.state.available(time.Now()) {
+		healthMu.Unlock()
+		return
+	}
+	out := r.out
+	healthMu.Unlock()
+	e := w.entry
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now()
+	s, _ := e.bestLocked(now)
+	if e.refs.Load() == 0 || e.dial != nil || s == nil || !e.canExpandLocked(now) || !s.wire.busy(now) || s.NumStreams() == 0 {
+		return
+	}
+	e.startDialLocked(out, w.id)
+}
+
+func (e *muxEntry) startDialLocked(out *outCfg, id routeKey) *muxDial {
+	setup, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	p := &muxDial{started: time.Now(), done: make(chan struct{}), cancel: cancel}
+	e.dial = p
+	go e.connect(setup, p, out, id)
+	return p
 }
 
 func (e *muxEntry) connect(ctx context.Context, p *muxDial, out *outCfg, id routeKey) {
@@ -217,12 +268,12 @@ func (e *muxEntry) connect(ctx context.Context, p *muxDial, out *outCfg, id rout
 		current, _ := e.bestLocked(now)
 		switch {
 		case err == nil:
+			link.wire.warm.Store(&muxWarmup{entry: e, id: id})
 			e.backoff = 0
+			e.links = append(e.links, link)
 			if current == nil {
-				e.s = link
 				e.retryAt = time.Time{}
 			} else {
-				e.extra = link
 				e.retryAt = now.Add(time.Second)
 				if e.trim == nil {
 					e.trim = time.AfterFunc(muxIdleCheck, e.trimIdle)
@@ -236,6 +287,9 @@ func (e *muxEntry) connect(ctx context.Context, p *muxDial, out *outCfg, id rout
 		}
 	}
 	p.err = err
+	if p.timer != nil {
+		p.timer.Stop()
+	}
 	close(p.done)
 	e.mu.Unlock()
 	if abandoned && link != nil {
@@ -247,7 +301,7 @@ func (e *muxEntry) session(ctx context.Context, out *outCfg, id routeKey) (*muxL
 	queued := time.Now()
 	e.mu.Lock()
 	s, score := e.bestLocked(queued)
-	if s != nil && (score < muxPressure || e.extra != nil || queued.Before(e.retryAt)) {
+	if s != nil && (score < muxPressure || !e.canExpandLocked(queued)) {
 		e.reserveLocked(s)
 		e.mu.Unlock()
 		return s, nil
@@ -259,25 +313,26 @@ func (e *muxEntry) session(ctx context.Context, out *outCfg, id routeKey) (*muxL
 	}
 	p := e.dial
 	if p == nil {
-		setup, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		p = &muxDial{started: time.Now(), done: make(chan struct{}), cancel: cancel}
-		e.dial = p
-		go e.connect(setup, p, out, id)
+		p = e.startDialLocked(out, id)
 	}
 	// 并发较高但尚无大流量时只在后台建连。已有大流量才给新连接短暂的准备时间。
-	if s != nil && !s.wire.busy(queued) {
-		e.reserveLocked(s)
-		e.mu.Unlock()
-		return s, nil
+	var timeout <-chan struct{}
+	if s != nil {
+		// 同一次扩容的等待者共享截止时间。预算用完后直接沿用原连接。
+		remaining := muxSpillWait - time.Since(p.started)
+		if !s.wire.busy(queued) || remaining <= 0 {
+			e.reserveLocked(s)
+			e.mu.Unlock()
+			return s, nil
+		}
+		if p.spill == nil {
+			p.spill = make(chan struct{})
+			p.timer = time.AfterFunc(remaining, func() { close(p.spill) })
+		}
+		timeout = p.spill
 	}
 	p.waiting++
 	e.mu.Unlock()
-	var timeout <-chan time.Time
-	if s != nil {
-		timer := time.NewTimer(time.Until(p.started.Add(muxSpillWait)))
-		defer timer.Stop()
-		timeout = timer.C
-	}
 wait:
 	for {
 		select {
@@ -337,14 +392,9 @@ func (e *muxEntry) openStream(ctx context.Context, out *outCfg, id routeKey) (ne
 		return nil, ctx.Err()
 	}
 	e.mu.Lock()
-	other := e.extra
-	if s != e.s {
-		other = e.s
-	}
-	if other != nil && !other.IsClosed() {
+	other, _ := e.bestExceptLocked(time.Now(), s)
+	if other != nil {
 		e.reserveLocked(other)
-	} else {
-		other = nil
 	}
 	e.mu.Unlock()
 	if other == nil {

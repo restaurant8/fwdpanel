@@ -26,7 +26,7 @@ func TestIdleMuxHandoff(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		e.s.wire.live.last.Store(int64(time.Since(muxLiveClock) - muxIdleVerify - time.Second))
+		e.links[0].wire.live.last.Store(int64(time.Since(muxLiveClock) - muxIdleVerify - time.Second))
 	}, true)
 }
 

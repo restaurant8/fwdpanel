@@ -48,7 +48,37 @@ type recoveredNode struct {
 	until    time.Time
 }
 
-// 仅主同步循环访问。快照身份绑定中不使用代理地址，切换通信代理不应导致
+// 仅冷启动恢复的监听有期限。主同步可能在验证备用地址或等待网络，
+// 到期停用不得等到主循环下一轮，也不得误停刚获新授权的监听。
+type recoveryLease struct {
+	until time.Time
+	timer *time.Timer
+	done  chan struct{}
+}
+
+func (c *control) expireRecoveryAt(until time.Time, store *recoveryStore) recoveryLease {
+	done := make(chan struct{})
+	timer := time.AfterFunc(time.Until(until), func() {
+		defer close(done)
+		c.stopForwarding()
+		store.discard()
+		log.Print("面板失联期间的恢复配置已过期，已停止恢复的监听并继续尝试同步")
+	})
+	return recoveryLease{until: until, timer: timer, done: done}
+}
+
+// 仅主循环调用。若到期清理已经开始，等它退出后才能应用新规则、替换快照。
+func (l *recoveryLease) cancel() {
+	if l.timer == nil {
+		return
+	}
+	if !l.timer.Stop() {
+		<-l.done
+	}
+	*l = recoveryLease{}
+}
+
+// 主同步循环和到期回调串行访问。快照身份绑定中不使用代理地址，切换通信代理不应导致
 // 已合法取得的转发配置失效。面板、令牌、节点 ID、角色和监听配置必须一致。
 type recoveryStore struct {
 	path    string
@@ -155,6 +185,7 @@ func (s *recoveryStore) load(now time.Time) (*recoveredNode, error) {
 	if err != nil || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
 		return nil, errRecoveryInvalid
 	}
+	remaining = min(remaining, cert.NotAfter.Sub(now))
 	key, err := x509.ParseECPrivateKey(r.PrivateKey)
 	if err != nil || !key.PublicKey.Equal(cert.PublicKey) {
 		return nil, errRecoveryInvalid

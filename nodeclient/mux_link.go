@@ -16,8 +16,6 @@ const (
 	muxSpillWait  = 80 * time.Millisecond
 )
 
-var muxEpoch = time.Now()
-
 type muxLink struct {
 	*yamux.Session
 	wire      *muxWire
@@ -30,7 +28,7 @@ type muxLink struct {
 func newMuxLink(c net.Conn) (*muxLink, error) {
 	wire := &muxWire{Conn: c}
 	wire.live.received()
-	sess, err := yamux.Client(wire, muxConfig())
+	sess, err := yamux.Client(&muxWriter{Conn: wire}, muxConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -48,51 +46,64 @@ func (s *muxLink) cost(now time.Time) int {
 // yamux 每个方向只有一个读/写协程。按方向累计大块传输，
 // 短流的控制帧和单独的小包不会触发第二条连接。
 type muxWindow struct {
-	start time.Time
-	bytes int
+	start           time.Time
+	bytes, nextBusy int
 }
 
 type muxWire struct {
 	net.Conn
-	live      muxLiveness
-	in, out   muxWindow
-	busyUntil atomic.Int64
-	writing   atomic.Int64
+	live       muxLiveness
+	in, out    muxWindow
+	busyUntil  atomic.Int64
+	heavyUntil atomic.Int64
+	writing    atomic.Int64
+	warm       atomic.Pointer[muxWarmup]
 }
 
 func (w *muxWire) busy(now time.Time) bool {
-	t := int64(now.Sub(muxEpoch))
+	t := int64(now.Sub(muxLiveClock))
 	since := w.writing.Load()
 	return t < w.busyUntil.Load() || (since != 0 && t-since >= int64(100*time.Millisecond))
 }
 
-func (w *muxWire) record(win *muxWindow, n int) {
+// 收包活跃度、写阻塞和流量窗口共用本次 I/O 的采样时刻。
+func (w *muxWire) record(win *muxWindow, n int) int64 {
 	if n < 1024 {
-		return
+		return int64(time.Since(muxLiveClock))
 	}
 	now := time.Now()
+	t := int64(now.Sub(muxLiveClock))
 	if win.bytes == 0 || now.Sub(win.start) > time.Second {
 		win.start, win.bytes = now, 0
+		win.nextBusy = 256 << 10
 	}
 	win.bytes += n
-	if win.bytes >= 256<<10 {
-		w.busyUntil.Store(int64(now.Sub(muxEpoch) + time.Second))
-		win.bytes = 0
+	if win.bytes >= win.nextBusy {
+		w.busyUntil.Store(t + int64(time.Second))
+		win.nextBusy = win.bytes + (256 << 10)
 	}
+	// 大流独占连接时就开始准备备用传输，避免等到第一个小请求才握手。
+	// 每个方向每秒最多触发一次，轻载仍只维持一条隧道。
+	const warmThreshold = 2 << 20
+	if win.bytes >= warmThreshold && win.bytes-n < warmThreshold {
+		w.heavyUntil.Store(t + int64(time.Second))
+		if warm := w.warm.Load(); warm != nil {
+			go warm.start()
+		}
+	}
+	return t
 }
 
 func (w *muxWire) Read(b []byte) (int, error) {
 	n, err := w.Conn.Read(b)
 	if n > 0 {
-		w.live.received()
+		w.live.last.Store(w.record(&w.in, n))
 	}
-	w.record(&w.in, n)
 	return n, err
 }
 
 func (w *muxWire) Write(b []byte) (int, error) {
-	w.record(&w.out, len(b))
-	w.writing.Store(int64(time.Since(muxEpoch)))
+	w.writing.Store(w.record(&w.out, len(b)))
 	n, err := w.Conn.Write(b)
 	w.writing.Store(0)
 	return n, err

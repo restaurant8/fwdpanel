@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -40,6 +43,64 @@ func readFrame(r io.Reader, buf []byte) (int, error) {
 	return n, err
 }
 
+// 流式隧道一次读取已经到达的多帧，不等后续帧。小包直接借用读缓冲，
+// 首次遇到超出缓冲的帧才另配大包空间。原生数据报保持一次读一个包。
+type udpReader struct {
+	src      io.Reader
+	stream   *bufio.Reader
+	consumed int
+	buf      []byte
+}
+
+func newUDPReader(src io.Reader, framed bool, limit int) udpReader {
+	if framed {
+		return udpReader{stream: bufio.NewReader(src)}
+	}
+	return udpReader{src: src, buf: make([]byte, limit)}
+}
+
+// 返回的切片只在下次读取前有效。调用方同步转发完成后再读下一包。
+func (r *udpReader) next() ([]byte, error) {
+	if r.stream == nil {
+		n, err := r.src.Read(r.buf)
+		return r.buf[:n], err
+	}
+	if r.consumed != 0 {
+		r.stream.Discard(r.consumed) // 上次 Peek 成功，已在缓冲区内。
+		r.consumed = 0
+	}
+	hdr, err := r.stream.Peek(2)
+	if err != nil {
+		if len(hdr) != 0 && err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	size := 2 + int(binary.BigEndian.Uint16(hdr))
+	if size > r.stream.Size() {
+		if r.buf == nil {
+			r.buf = make([]byte, udpMaxSize)
+		}
+		n, err := readFrame(r.stream, r.buf)
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		return r.buf[:n], nil
+	}
+	b, err := r.stream.Peek(size)
+	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	r.consumed = size
+	return b[2:], nil
+}
+
 // b 的前两个字节是保留区，不属于负载。
 func sendPacket(w io.Writer, b []byte, framed bool) error {
 	if len(b) < 2 || len(b)-2 > udpMaxSize {
@@ -55,6 +116,12 @@ func sendPacket(w io.Writer, b []byte, framed bool) error {
 		return io.ErrShortWrite
 	}
 	return err
+}
+
+// 单个数据报超出路径 MTU 或 DTLS 的转义上限时，丢弃该包并保留会话。
+// 字节流可能已写入半帧，任何写错误都必须结束该流。
+func dropOversizedUDP(err error, framed bool) bool {
+	return !framed && (err == errUDPControlTooLarge || errors.Is(err, syscall.EMSGSIZE))
 }
 
 func (l *ruleListener) serveUDP(pc *net.UDPConn) {
@@ -145,6 +212,10 @@ func (l *ruleListener) runUDPSession(pc net.PacketConn, client net.Addr, s *udpS
 	}
 	startSession(&udpConns)
 	lims := l.lims(cfg)
+	limit := udpMaxSize
+	if !framed && cfg.Out != nil {
+		limit = udpDTLSPayload
+	}
 	idle := watchDatagrams(udpIdle, up)
 	defer idle.stop()
 
@@ -158,26 +229,23 @@ func (l *ruleListener) runUDPSession(pc net.PacketConn, client net.Addr, s *udpS
 	go func() {
 		defer close(done)
 		defer s.stop()
-		buf := make([]byte, udpMaxSize)
+		reader := newUDPReader(up, framed, limit)
 		for {
-			var n int
-			var err error
-			if framed {
-				n, err = readFrame(up, buf)
-			} else {
-				n, err = up.Read(buf)
-			}
+			data, err := reader.next()
 			if err != nil {
 				return
 			}
 			idle.touch()
 			for _, lim := range lims {
-				lim.down.wait(n)
+				lim.down.wait(len(data))
 			}
-			if _, err := pc.WriteTo(buf[:n], client); err != nil {
+			if n, err := pc.WriteTo(data, client); err != nil || n != len(data) {
+				if dropOversizedUDP(err, false) {
+					continue
+				}
 				return
 			}
-			addTraffic(l.id, int64(n))
+			addTraffic(l.id, int64(len(data)))
 		}
 	}()
 
@@ -193,7 +261,7 @@ func (l *ruleListener) runUDPSession(pc net.PacketConn, client net.Addr, s *udpS
 			return
 		}
 		size := len(pkt.data) - udpHeadroom
-		if len(pp) > 0 && len(pp)+size > 65507 {
+		if len(pp)+size > limit || (len(pp) > 0 && len(pp)+size > 65507) {
 			pkt.release()
 			continue
 		}
@@ -206,6 +274,9 @@ func (l *ruleListener) runUDPSession(pc net.PacketConn, client net.Addr, s *udpS
 		err = sendPacket(up, b, framed)
 		pkt.release()
 		if err != nil {
+			if dropOversizedUDP(err, framed) {
+				continue
+			}
 			return
 		}
 		addTraffic(l.id, int64(size))
@@ -224,44 +295,52 @@ func relayUDPWithIdle(tun net.Conn, up net.Conn, rule uint, framed bool, interva
 	done := make(chan struct{})
 	defer func() {
 		up.Close()
-		tun.Close()
+		closeUDPTransport(tun)
 		<-done
 		udpConns.Add(-1)
 	}()
 	go func() {
 		defer close(done)
-		defer tun.Close()
+		defer closeUDPTransport(tun)
 		defer up.Close()
-		buf := make([]byte, udpMaxSize+2)
+		// 多读一个字节用于识别超出 DTLS 上限的回包，禁止把截断的前缀发给客户端。
+		size := udpMaxSize
+		if !framed {
+			size = udpDTLSPayload + 1
+		}
+		buf := make([]byte, size+2)
 		for {
 			n, err := up.Read(buf[2:])
 			if err != nil {
 				return
 			}
+			if !framed && n > udpDTLSPayload {
+				continue
+			}
 			idle.touch()
 			err = sendPacket(tun, buf[:2+n], framed)
 			if err != nil {
+				if dropOversizedUDP(err, framed) {
+					continue
+				}
 				return
 			}
 			addTraffic(rule, int64(n))
 		}
 	}()
-	buf := make([]byte, udpMaxSize)
+	reader := newUDPReader(tun, framed, udpDTLSPayload)
 	for {
-		var n int
-		var err error
-		if framed {
-			n, err = readFrame(tun, buf)
-		} else {
-			n, err = tun.Read(buf)
-		}
+		data, err := reader.next()
 		if err != nil {
 			return
 		}
 		idle.touch()
-		if _, err := up.Write(buf[:n]); err != nil {
+		if n, err := up.Write(data); err != nil || n != len(data) {
+			if dropOversizedUDP(err, false) {
+				continue
+			}
 			return
 		}
-		addTraffic(rule, int64(n))
+		addTraffic(rule, int64(len(data)))
 	}
 }

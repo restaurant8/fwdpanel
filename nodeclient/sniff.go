@@ -53,19 +53,26 @@ func sniff(data []byte) (proto, host, path string) {
 	}
 	for _, m := range httpMethods {
 		if bytes.HasPrefix(data, []byte(m)) {
-			lines := strings.Split(string(data), "\r\n")
-			if f := strings.Fields(lines[0]); len(f) >= 2 {
-				path, _, _ = strings.Cut(f[1], "?")
+			// 首部和请求体常在同一包里。只复制需要保留的字段，遇到空行即止。
+			line, headers, _ := bytes.Cut(data[len(m):], []byte("\r\n"))
+			for field := range bytes.FieldsSeq(line) {
+				p, _, _ := bytes.Cut(field, []byte("?"))
+				path = string(p)
+				break
 			}
-			for _, l := range lines[1:] {
-				if l == "" {
+			var rawHost []byte
+			for l := range bytes.SplitSeq(headers, []byte("\r\n")) {
+				if len(l) == 0 {
 					break
 				}
-				if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(k, "Host") {
-					host = strings.TrimSpace(v)
-					if h, _, err := net.SplitHostPort(host); err == nil {
-						host = h
-					}
+				if k, v, ok := bytes.Cut(l, []byte(":")); ok && bytes.EqualFold(k, []byte("Host")) {
+					rawHost = v
+				}
+			}
+			host = string(bytes.TrimSpace(rawHost))
+			if strings.Contains(host, ":") {
+				if h, _, err := net.SplitHostPort(host); err == nil {
+					host = h
 				}
 			}
 			return "http", strings.ToLower(host), path
@@ -227,11 +234,12 @@ func (p *pendingScreen) Read(b []byte) (int, error) {
 func (pc *peekConn) checkHeader(f *filterCfg) bool {
 	defer pc.SetReadDeadline(time.Time{})
 	var data []byte
+	var scan httpHeaderScan
 	waiting := false
 	for {
 		n := pc.r.Buffered()
 		data, _ = pc.r.Peek(n)
-		if !f.needHeader(data) {
+		if !f.needHeader(data, &scan) {
 			break
 		}
 		if !waiting {
@@ -250,7 +258,7 @@ func (pc *peekConn) checkHeader(f *filterCfg) bool {
 }
 
 // 只等待当前策略需要的字段。已不可能是受控协议的短报文可以立即转发。
-func (f *filterCfg) needHeader(data []byte) bool {
+func (f *filterCfg) needHeader(data []byte, scan *httpHeaderScan) bool {
 	n := len(data)
 	host := len(f.AllowedHost) > 0 || len(f.BlockedHost) > 0
 	switch data[0] {
@@ -282,23 +290,30 @@ func (f *filterCfg) needHeader(data []byte) bool {
 		if blockHTTP {
 			return false
 		}
-		if !host {
-			return !bytes.Contains(data, []byte("\r\n"))
-		}
-		// 完整的 Host 行已足够核对路径和域名，无须等待后续的大字段。
-		for {
-			line, rest, ok := bytes.Cut(data, []byte("\r\n"))
-			if !ok {
-				return true
-			}
-			if len(line) == 0 {
-				return false
-			}
-			if name, _, found := bytes.Cut(line, []byte(":")); found && bytes.EqualFold(name, []byte("Host")) {
-				return false
-			}
-			data = rest
-		}
+		return scan.needMore(data, host)
 	}
 	return false
+}
+
+// Peek 的数据只会增长。分段到达时沿用上次的搜索位置，保留可能跨段的回车。
+type httpHeaderScan struct{ line, next int }
+
+func (s *httpHeaderScan) needMore(data []byte, host bool) bool {
+	for {
+		i := bytes.Index(data[s.next:], []byte("\r\n"))
+		if i < 0 {
+			s.next = max(s.line, len(data)-1)
+			return true
+		}
+		end := s.next + i
+		if !host || end == s.line {
+			return false
+		}
+		// 完整的 Host 行已足够核对路径和域名，无须等待后续的大字段。
+		name, _, found := bytes.Cut(data[s.line:end], []byte(":"))
+		if found && bytes.EqualFold(name, []byte("Host")) {
+			return false
+		}
+		s.line, s.next = end+2, end+2
+	}
 }

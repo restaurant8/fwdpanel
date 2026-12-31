@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -193,6 +194,50 @@ func TestRecoveryRejectsUnsafeFiles(t *testing.T) {
 		if err := os.Remove(s.path); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRecoveryLease(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		renewed bool
+	}{{"stalled_control", false}, {"reauthorized", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, r, cert := recoveryFixture(t)
+			// 即便快照还在有效期内，恢复期限也不能晚于身份有效期。
+			now := cert.Leaf.NotAfter.Add(-time.Minute)
+			if err := store.save(now, r, cert, nil); err != nil {
+				t.Fatal(err)
+			}
+			cached, err := store.load(now)
+			if err != nil || cached == nil || !cached.until.Equal(cert.Leaf.NotAfter) {
+				t.Fatal("recovery outlived certificate", err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				c := &control{in: newIngress(), service: &serviceState{out: new(egress)}}
+				c.in.ls[1] = &ruleListener{id: 1}
+				c.wmu.Lock() // 控制面阻塞时，过期不依赖主同步循环再次取得控制锁。
+				defer c.wmu.Unlock()
+				lease := c.expireRecoveryAt(time.Now().Add(cached.until.Sub(now)), store)
+				time.Sleep(time.Minute - time.Nanosecond)
+				synctest.Wait()
+				if !c.in.statuses()[1].OK {
+					t.Fatal("early expiration")
+				}
+				if tc.renewed {
+					lease.cancel()
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if c.in.statuses()[1].OK != tc.renewed {
+					t.Fatal("wrong listeners after recovery deadline")
+				}
+				if _, err := os.Stat(store.path); tc.renewed && err != nil || !tc.renewed && !os.IsNotExist(err) {
+					t.Fatal("wrong recovery file after deadline", err)
+				}
+				lease.cancel() // 可等待已触发的回调，也可重复取消。
+			})
+		})
 	}
 }
 

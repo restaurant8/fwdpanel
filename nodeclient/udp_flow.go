@@ -158,6 +158,6 @@ func (s *udpSession) stop() {
 		pending = next
 	}
 	if up != nil {
-		up.Close()
+		closeUDPTransport(up)
 	}
 }

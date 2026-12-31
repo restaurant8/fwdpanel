@@ -325,7 +325,7 @@ func (e *egress) runReverse(dst reverseTarget, stop chan struct{}) error {
 		return errors.New(reply)
 	}
 	c.SetDeadline(time.Time{})
-	sess, err := yamux.Server(c, muxConfig())
+	sess, err := yamux.Server(&muxWriter{Conn: c}, muxConfig())
 	if err != nil {
 		return err
 	}

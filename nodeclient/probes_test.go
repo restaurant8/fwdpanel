@@ -240,7 +240,7 @@ func TestProbeFailoverRecoveryAndDrain(t *testing.T) {
 		return c
 	}
 	long := open(o)
-	session := main.mux.s
+	session := main.mux.links[0]
 	if session == nil || session.IsClosed() {
 		t.Fatal("expected reusable session")
 	}

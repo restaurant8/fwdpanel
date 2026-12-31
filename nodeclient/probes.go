@@ -63,8 +63,8 @@ func (job checkJob) run() {
 		s.checking = false
 		s.nextCheck = start.Add(10 * time.Second)
 		if err == nil {
-			s.fails, s.downUntil = 0, time.Time{}
-		} else {
+			s.success(time.Now())
+		} else if !s.lastOK.After(start) {
 			s.fails++
 			s.downUntil = time.Now().Add(15 * time.Second)
 		}

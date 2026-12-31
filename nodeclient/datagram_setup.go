@@ -107,13 +107,15 @@ func reservedUDPFrame(p []byte) bool {
 	return true
 }
 
+var errUDPControlTooLarge = errors.New("UDP 控制前缀转义后超出 DTLS 报文上限")
+
 func (s *datagramSession) Write(p []byte) (int, error) {
 	if !reservedUDPFrame(p) {
 		return s.Conn.Write(p)
 	}
 	// 极限长报文若连同整条转义序列也完全相同，不能再插入字节。
 	if len(p) >= udpDTLSPayload {
-		return 0, errors.New("UDP 控制前缀转义后超出 DTLS 报文上限")
+		return 0, errUDPControlTooLarge
 	}
 	packet := make([]byte, len(p)+1)
 	copy(packet, udpSetupData)

@@ -80,22 +80,37 @@ func readTunnelReply(c net.Conn, max int) (string, error) {
 	if bytes.IndexByte(first[:], '\n') >= 0 {
 		return "", errors.New("隧道回复无效")
 	}
-	rest, err := readLine(c, max-len(first))
+	// 非 OK 的回复会结束本次连接，可以成块读取错误行。仍限制读取总长度。
+	limit := &io.LimitedReader{R: c, N: int64(max - len(first))}
+	r := headerReaders.Get().(*bufio.Reader)
+	r.Reset(limit)
+	rest, err := r.ReadString('\n')
+	r.Reset(nil)
+	headerReaders.Put(r)
 	if err != nil {
+		if limit.N <= 0 {
+			return "", errLineTooLong
+		}
 		return "", err
 	}
-	return string(first[:]) + rest, nil
+	return string(first[:]) + rest[:len(rest)-1], nil
 }
 
-var relayBuffers = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+var (
+	relaySmallBuffers = sync.Pool{New: func() any { return new([4 << 10]byte) }}
+	relayBuffers      = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+)
 
 // 正常 EOF 只关闭写方向，以便请求发完后还能接收完整响应。
 // 写失败、重置等硬错误必须唤醒另一侧，包括 Close 仅为半关闭的复用流。
 func relayPipe(dst, src net.Conn, rule uint, lims []*limPair, up bool) {
-	buf := relayBuffers.Get().(*[32 * 1024]byte)
-	defer relayBuffers.Put(buf)
+	// 上下行独立按需扩容，空闲和小报文方向无需一直占用大缓冲。
+	pool := &relaySmallBuffers
+	storage := pool.Get()
+	defer func() { pool.Put(storage) }()
+	buf := storage.(*[4 << 10]byte)[:]
 	for {
-		n, err := src.Read(buf[:])
+		n, err := src.Read(buf)
 		if n > 0 {
 			for _, l := range lims {
 				l.dir(up).wait(n)
@@ -120,6 +135,12 @@ func relayPipe(dst, src net.Conn, rule uint, lims []*limPair, up bool) {
 		}
 		if err != nil {
 			break
+		}
+		if n == len(buf) && pool == &relaySmallBuffers {
+			pool.Put(storage)
+			pool = &relayBuffers
+			storage = pool.Get()
+			buf = storage.(*[32 << 10]byte)[:]
 		}
 	}
 	dst.SetReadDeadline(time.Now())

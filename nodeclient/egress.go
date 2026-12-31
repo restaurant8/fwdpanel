@@ -351,7 +351,7 @@ func (e *egress) handle(c net.Conn) {
 		return
 	}
 	c.SetDeadline(time.Time{})
-	sess, err := yamux.Server(c, muxConfig())
+	sess, err := yamux.Server(&muxWriter{Conn: c}, muxConfig())
 	if err != nil {
 		c.Close()
 		return

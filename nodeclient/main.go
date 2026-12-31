@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-var version = "0.21.0-dev"
+var version = "0.22.0-dev"
 
 // localTunnelPort 是启动参数 -tunnel-port 指定的出口隧道端口，0 表示用设备组的设置。
 var localTunnelPort int
@@ -52,7 +52,8 @@ type outCfg struct {
 }
 
 type ruleCfg struct {
-	TLSFromGroup uint `json:"tls_from_group,omitempty"`
+	limits       []*limPair // 入口发布的本地速率桶，不进入同步或恢复数据
+	TLSFromGroup uint       `json:"tls_from_group,omitempty"`
 	fromPeers    *peerPins
 	SmartBind    bool   `json:"udp_smart_bind"`
 	OriginTLS    bool   `json:"origin_tls,omitempty"`
@@ -337,10 +338,14 @@ func main() {
 	}
 	skipPublicIP := os.Getenv("LOCAL_DEMO") == "1" || os.Getenv("NO_PUBLIC_IP") == "1"
 	scope := recoveryScope(*outbound, checkRole, *revPort, local)
-	store, err := newRecoveryStore(*idFile, url, *token, uid, scope, *recoveryTTL)
-	if err != nil {
-		log.Fatal(err)
+	storeForPanel := func() *recoveryStore {
+		s, err := newRecoveryStore(*idFile, address.base+syncPath, *token, uid, scope, *recoveryTTL)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return s
 	}
+	store := storeForPanel()
 	cached, err := store.load(time.Now())
 	if err != nil {
 		log.Printf("跳过失联恢复: %v", err)
@@ -383,15 +388,25 @@ func main() {
 
 	wasOK := false
 	first := true
-	var offlineUntil time.Time
+	var offline recoveryLease
+	// 当前地址已返回的授权立即生效并持久化，不能等待可能耗时数秒的
+	// 备用地址探测或迁移。切换成功后用新地址绑定、保存试同步的新授权。
+	applySync := func(resp *syncResp, req *syncReq) {
+		offline.cancel()
+		if checkRole && *outbound != (resp.Type == "out") {
+			store.discard()
+			log.Fatal("is-outbound 与面板设备组角色不符")
+		}
+		setGlobal(resp.Global, resp.GlobalTTL)
+		ctl.applyForwarding(resp, req, *revPort)
+		if err := store.save(time.Now(), resp, identity, out); err != nil {
+			// 更新失败时旧快照可能已被部分撤权，不保留旧文件。
+			store.discard()
+			log.Printf("保存节点恢复配置失败: %v", err)
+		}
+	}
 	var retry retryBackoff
 	for {
-		if !offlineUntil.IsZero() && !time.Now().Before(offlineUntil) {
-			log.Print("面板失联期间的恢复配置已过期，停止转发并继续尝试同步")
-			ctl.stopForwarding()
-			store.discard()
-			offlineUntil = time.Time{}
-		}
 		req := syncReq{TLSSPKI: pin, UID: uid, Name: *name, Version: version, Advertise: *advertise,
 			Conns: tcpConns.Load() + udpConns.Load(), ConnsUDP: udpConns.Load(), Rules: in.statuses(),
 			Status: probe.collect(), Terminal: *enableTerm, TunnelPort: localTunnelPort, Weight: *weight, RevPort: in.reversePort(), IPv6: *advertise6}
@@ -420,8 +435,8 @@ func main() {
 		if cached != nil {
 			attempt.Timeout = min(attempt.Timeout, 4*time.Second)
 		}
-		if !offlineUntil.IsZero() {
-			attempt.Timeout = min(attempt.Timeout, max(time.Nanosecond, time.Until(offlineUntil)))
+		if !offline.until.IsZero() {
+			attempt.Timeout = min(attempt.Timeout, max(time.Nanosecond, time.Until(offline.until)))
 		}
 		started := time.Now()
 		wasFirst := first
@@ -434,48 +449,49 @@ func main() {
 		}
 		if first {
 			first = false
-			if cached != nil && time.Now().Before(cached.until) && temporarySyncFailure(err) {
-				offlineUntil = cached.until
+			valid := cached != nil && time.Now().Before(cached.until)
+			restore := valid && temporarySyncFailure(err)
+			if restore {
 				identity = cached.identity
 				pin = spkiPin(identity.Leaf)
 				req.TLSSPKI = pin
+			}
+			if valid && cached.config.Type == "out" && (restore || err == nil && resp.Type == "out") {
+				// 在线重启仍更换 TLS 身份并只用新规则。尽量保留原动态端口，
+				// 让尚未拿到新地址的入口继续访问；固定端口与冲突回退优先。
 				out.lostPort = cached.ports
 			}
 			startupIdentity = identity
 			go ctl.repairListeners()
-			if !offlineUntil.IsZero() {
+			if restore {
 				ctl.applyForwarding(cached.config, &req, *revPort)
+				offline = ctl.expireRecoveryAt(cached.until, store)
 				log.Printf("面板暂时不可达，已从本地恢复 %d 条%s规则，有效至 %s",
-					len(cached.config.Rules), roles[cached.config.Type], offlineUntil.Format(time.RFC3339))
+					len(cached.config.Rules), roles[cached.config.Type], cached.until.Format(time.RFC3339))
 			}
 			cached = nil
 		}
-		if err == nil && checkRole && *outbound != (resp.Type == "out") {
-			store.discard()
-			log.Fatal("is-outbound 与面板设备组角色不符")
-		}
 		if err == nil {
+			applySync(resp, &req)
 			address.backup.update(resp.PanelBackups, resp.Type)
+		} else if syncRejected(err) {
+			// 明确撤权不属于失联，先停止监听再处理控制连接和备用地址。
+			offline.cancel()
+			ctl.stopForwarding()
+			store.discard()
 		}
 		if err != nil || resp.PanelMove == nil {
-			if next := address.tryBackups(ctl, client, &req, time.Now(), offlineUntil, wasFirst, ctlStarted, err); next != nil {
+			if next := address.tryBackups(ctl, client, &req, time.Now(), offline.until, wasFirst, ctlStarted, err); next != nil {
 				resp, err = next, nil
 				lastSyncMS = 0
-				url = address.base + syncPath
-				store, err = newRecoveryStore(*idFile, url, *token, uid, scope, *recoveryTTL)
-				if err != nil {
-					log.Fatal(err)
-				}
+				store = storeForPanel()
+				applySync(resp, &req)
 			}
 		}
 		delay := 10 * time.Second
 		if err != nil {
 			svc.upgradeSync(false)
 			if syncRejected(err) {
-				// 明确撤权不属于失联。停止监听并清除旧快照，后续只接受新的有效授权。
-				ctl.stopForwarding()
-				store.discard()
-				offlineUntil = time.Time{}
 				ctl.wmu.Lock()
 				if ctl.ws != nil {
 					ctl.ws.Close()
@@ -488,8 +504,6 @@ func main() {
 			log.Printf("同步失败，%v 后重试: %v", delay.Round(time.Millisecond), err)
 			wasOK = false
 		} else {
-			offlineUntil = time.Time{}
-			setGlobal(resp.Global, resp.GlobalTTL)
 			if !wasOK {
 				log.Printf("已连接面板，角色: %s", roles[resp.Type])
 				wasOK = true
@@ -498,16 +512,9 @@ func main() {
 			if resp.Interval > 0 {
 				delay = time.Duration(resp.Interval) * time.Second
 			}
-			ctl.applyForwarding(resp, &req, *revPort)
 			if next := address.migrate(ctl, client, &req, resp); next != nil {
-				url = address.base + syncPath
-				store, err = newRecoveryStore(*idFile, url, *token, uid, scope, *recoveryTTL)
-				if err != nil {
-					log.Fatal(err)
-				}
-				resp = next
-				setGlobal(resp.Global, resp.GlobalTTL)
-				ctl.applyForwarding(resp, &req, *revPort)
+				store = storeForPanel()
+				applySync(next, &req)
 			}
 			ctl.setBackupGuard(address.backup, client)
 			address.backup.warm(ctl, client, time.Now())
@@ -518,11 +525,6 @@ func main() {
 				delay = min(delay, time.Second)
 			} else if address.status == "pending" || address.status == "failed" {
 				delay = min(delay, 5*time.Second)
-			}
-			if err := store.save(time.Now(), resp, identity, out); err != nil {
-				// 更新失败时旧快照可能已被部分撤权，不保留旧文件。
-				store.discard()
-				log.Printf("保存节点恢复配置失败: %v", err)
 			}
 			svc.upgradeSync(true)
 			svc.synced()
@@ -540,10 +542,9 @@ func main() {
 		}
 		ctl.finishService(job, err == nil)
 		job = nil
-		if !offlineUntil.IsZero() {
-			delay = min(delay, time.Until(offlineUntil))
-		}
 		select {
+		case <-offline.done:
+			offline = recoveryLease{}
 		case job = <-svc.requests:
 		case <-time.After(delay):
 		case <-ctl.nudge:
