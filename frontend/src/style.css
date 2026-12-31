@@ -276,6 +276,7 @@ body.dark .probe-page { background: #181722; --probe-accent: #b9a7ff; }
 }
 
 .probe-actions .probe-delete-button,
+.probe-actions .probe-terminal-button,
 .probe-actions .probe-capacity-button {
   height: 32px;
 }

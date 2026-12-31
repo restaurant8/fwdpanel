@@ -218,7 +218,7 @@ def verify_checksums(data, expected):
 
 
 def scan_packages(directory, literals):
-    allowed = {"install.sh", "install-command.txt", "SHA256SUMS", "sha256sums.txt"}
+    allowed = {"install.sh", "update-menu.sh", "install-command.txt", "SHA256SUMS", "sha256sums.txt"}
     packages = {"fwdpanel_linux_amd64.tar.gz", "fwdpanel_linux_arm64.tar.gz"}
     nodes = {"nodeclient_linux_" + arch + ".tar.gz" for arch in ("amd64", "amd64v3", "arm64")}
     entries = {child.name for child in directory.iterdir()}
@@ -230,7 +230,7 @@ def scan_packages(directory, literals):
         path = directory / name
         if not path.is_file() or path.is_symlink():
             reject("发布目录包含链接或特殊文件。")
-        if name in packages | nodes | {"install.sh"}:
+        if name in packages | nodes | {"install.sh", "update-menu.sh"}:
             with path.open("rb") as stream:
                 digest = hashlib.sha256()
                 for block in iter(lambda: stream.read(1 << 20), b""):

@@ -14,10 +14,10 @@ import (
 )
 
 // 用 var 而不是 const：测试在线升级时可以用 -ldflags "-X main.panelVersion=..." 构建一个"旧版本"
-var panelVersion = "1.0.3"
+var panelVersion = "1.0.4"
 
 // nodeVersion 是内嵌的节点端安装包的版本，升级计划只允许安装更高版本。
-var nodeVersion = "1.0.3"
+var nodeVersion = "1.0.4"
 
 // ---------- KV：站点设置、支付通道、套餐、兑换码、推送设置 ----------
 
@@ -246,6 +246,7 @@ type nodeRow struct {
 	Weight           int             `json:"weight"`    // 出口节点实际生效的权重
 	Online           bool            `json:"online"`
 	Terminal         bool            `json:"terminal"`
+	ControlConnected bool            `json:"control_connected,omitempty"`
 	LastSeen         time.Time       `json:"last_seen"`
 	LastSync         *time.Time      `json:"last_sync,omitempty"`
 	Status           json.RawMessage `json:"status"`
@@ -258,8 +259,7 @@ type nodeRow struct {
 func statusRow(n *Node, admin bool) nodeRow {
 	lv := getLive(n.ID)
 	nr := nodeRow{ID: n.ID, Name: n.Name, Note: n.Note, IP: n.host(), IP6: n.IP6, Version: n.Version, Conns: n.Conns, ConnsTCP: n.Conns - n.ConnsUDP, ConnsUDP: n.ConnsUDP, Weight: n.weight(),
-		Online: n.online(), LastSeen: n.LastSeen, HasIPv6: n.IP6 != "", Status: lv.Status,
-		Terminal: admin && lv.Terminal && nodeConnected(n.ID)}
+		Online: n.online(), LastSeen: n.LastSeen, HasIPv6: n.IP6 != "", Status: lv.Status}
 	// WebSocket 心跳会刷新 LastSeen，只有完整同步才更新探针。
 	if !lv.lastSync.IsZero() {
 		nr.LastSync = &lv.lastSync
@@ -304,6 +304,8 @@ func statusRow(n *Node, admin bool) nodeRow {
 		}
 		nr.IP, nr.IP6 = "", "" // 节点地址只给管理员看
 	} else if nc := getNodeConnection(n.ID); nr.Online && nc != nil {
+		nr.ControlConnected = true
+		nr.Terminal = lv.Terminal
 		if o := nc.service.snapshot(); o.fresh(time.Now().Unix()) {
 			nr.RestartEnabled, nr.UpgradeEnabled, nr.HotBlock = o.RestartEnabled, o.UpgradeEnabled, o.HotBlock
 			nr.UninstallEnabled = o.UninstallEnabled && nc.serviceName != ""
@@ -321,6 +323,7 @@ func handleStatus(c *gin.Context) {
 	u := me(c)
 	var groups []DeviceGroup
 	db.Order("id desc").Find(&groups)
+	orderGroups("device_order", groups, func(g DeviceGroup) uint { return g.ID })
 	var nodes []Node
 	db.Order("id").Find(&nodes)
 	jobs := map[uint]NodeUninstall{}

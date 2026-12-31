@@ -2,5 +2,9 @@
 base-url: "https://panel.example.com"
 token: "REPLACE_WITH_GROUP_TOKEN"
 is-outbound: false
-# Set to false to prevent the panel from upgrading this node.
+# Only grant these permissions to a trusted panel. Remote terminal runs as the service user.
+enable-restart: true
 enable-upgrade: true
+enable-terminal: true
+# Remote removal requires an installer-managed service.
+enable-uninstall: true

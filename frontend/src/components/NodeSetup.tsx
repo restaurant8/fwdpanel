@@ -4,7 +4,7 @@ import { BugOutlined, CloudDownloadOutlined, CopyOutlined, SettingOutlined } fro
 import type { AdminGroup } from '../api'
 import { useAuth } from '../App'
 import { copyText, errMsg, groupJSON, nodeYAML, remoteHTTPPanel } from '../util'
-import { fetchManifest, installDefaults, nodeArchs, nodeInstallCommand, nodeQuickCommand, validateProxyLink, type InstallOptions, type Manifest } from '../nodeInstall'
+import { fetchManifest, installDefaults, nodeArchs, nodePermissions, nodeInstallCommand, nodeQuickCommand, validateProxyLink, type InstallOptions, type Manifest } from '../nodeInstall'
 import { nodeProxyStore, withoutInstallProxy } from '../nodeProxyPrefs'
 
 function ConfigBlock({ title, text }: { title: string; text: string }) {
@@ -123,8 +123,20 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
           </Form.Item>}
         </Col>
       </Row>
-      {!opts.update && <Form.Item label="允许面板滚动升级" extra="新装节点默认允许管理员分批更新节点程序。仅支持可信 HTTPS 或直连本机面板。">
-        <Switch aria-label="允许面板滚动升级" checked={opts.allowUpgrade} onChange={allowUpgrade => change({ allowUpgrade })} />
+      {!opts.update && <Form.Item label="面板管理员权限" extra="仅支持可信 HTTPS 或直连本机面板。远程卸载还需要安装器托管的服务。">
+        <Row gutter={[12, 8]}>
+          {nodePermissions.map(([key, label]) => (
+            <Col span={12} key={key}>
+              <Space size={8}>
+                <Switch aria-label={'允许面板' + label} checked={opts[key]} onChange={allow => change({ [key]: allow })} />
+                {label}
+              </Space>
+            </Col>
+          ))}
+        </Row>
+        {(opts.allowTerminal || opts.allowUninstall) && <Alert style={{ marginTop: 10 }} type="warning" showIcon
+          message={(opts.allowTerminal ? '在线终端可用节点权限执行命令，通常为 root。' : '') +
+            (opts.allowUninstall ? '远程卸载可删除节点程序和配置。' : '') + '请确认信任面板管理员。'} />}
       </Form.Item>}
       {offline ? <>
         <Form.Item label="Linux 节点架构" extra="先把所选安装包上传到服务器，在安装包所在目录执行命令。">
@@ -175,9 +187,9 @@ function InstallPanel({ group, personal, offline, store }: Props & { offline: bo
       <Space direction="vertical" style={{ width: '100%' }}>
         {opts.communication === 'prompt' && <Typography.Text type="secondary">运行命令时在节点终端隐藏输入通信代理链接。</Typography.Text>}
         {opts.communication === 'clear' && <Alert type="warning" showIcon message="执行此命令会清除节点通信代理。此操作仅限本次命令。" />}
-        {opts.update && <Alert type="info" showIcon message="升级保留原服务的面板、组密钥、启动参数和滚动升级授权。通信代理按上方选项处理。" />}
+        {opts.update && <Alert type="info" showIcon message="升级保留原服务的面板、组密钥、启动参数和原有远程授权。通信代理按上方选项处理。" />}
         <Typography.Text type="secondary">
-          新安装默认关闭远程重启、在线终端和远程卸载。使用新版安装器对接后，在节点服务器输入 <Typography.Text code>fwd</Typography.Text>，选择对应服务和「通信代理」即可修改。保存并重启会中断该节点现有连接。
+          在节点服务器输入 <Typography.Text code>fwd</Typography.Text>，选择对应服务后可用「6 通信代理」修改代理，或用「8 配置与高级操作」更改授权。保存并重启会中断该节点现有连接。
         </Typography.Text>
         {memory.error && <Alert type="error" showIcon message={memory.error} action={<Button size="small" onClick={() => setMemory({})}>仅用本次设置</Button>} />}
         {includesCredentials(opts) && <Alert type="warning" showIcon message="命令包含可还原的代理凭据。请保护剪贴板和终端历史，勿分享命令。" />}
@@ -237,6 +249,7 @@ export function NodeSetup({ group, personal = false }: Props) {
   const titles = { online: '在线部署', offline: '离线部署', config: '节点配置' }
   const items = [
     { key: 'group', label: label + (remembered ? ' · 已记住代理' : ''), disabled: true },
+    { key: 'permissions', label: '新装默认允许重启、升级、终端和卸载', disabled: true },
     { key: 'command', icon: <CopyOutlined />, label: remembered ? '复制安装命令（含已记住的代理）' : '复制一行安装命令', onClick: copyCommand },
     { key: 'online', icon: <SettingOutlined />, label: '在线部署与代理设置', onClick: () => setView('online') },
     { key: 'offline', icon: <CloudDownloadOutlined />, label: '离线部署', onClick: () => setView('offline') },
@@ -249,9 +262,9 @@ export function NodeSetup({ group, personal = false }: Props) {
       </Dropdown>
       {view && (
         <Modal title={titles[view] + ' · ' + label} open onCancel={() => setView(undefined)} footer={null} width={620} style={{ top: 24 }}>
-          {remoteHTTPPanel(origin) && <Alert showIcon type="warning" message="远程 HTTP 会明文发送密钥，不支持滚动升级和可信的失联恢复。请先为面板启用 HTTPS。" />}
+          {remoteHTTPPanel(origin) && <Alert showIcon type="warning" message="远程 HTTP 会明文发送密钥，不支持远程管理和可信的失联恢复。请先为面板启用 HTTPS。" />}
           {view === 'config' ? <>
-            <p>将 config.yml 保存在节点工作目录，直接运行 ./nodeclient。请妥善保管组密钥。此配置允许面板滚动升级，设为 <Typography.Text code>enable-upgrade: false</Typography.Text> 可关闭。在线终端、远程重启和远程卸载默认关闭。</p>
+            <p>将 config.yml 保存在节点工作目录，直接运行 ./nodeclient。请妥善保管组密钥。此配置允许面板管理员重启、升级、使用在线终端和远程卸载。终端可执行系统命令，卸载可删除节点配置且仅限安装器托管的服务。按需把相应的 enable 选项设为 false 即可关闭。</p>
             <ConfigBlock title="config.yml" text={nodeYAML(group, origin)} />
             <ConfigBlock title="已保存的设备组高级配置（面板自动下发）" text={groupJSON(group.config)} />
           </> : <InstallPanel key={store.key + view} store={store} group={group} personal={personal} offline={view === 'offline'} />}

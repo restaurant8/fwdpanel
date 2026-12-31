@@ -77,8 +77,10 @@ export function nodeYAML(group: { type: string; token: string }, origin = window
     `base-url: ${JSON.stringify(origin)}`,
     `token: ${JSON.stringify(group.token)}`,
     `is-outbound: ${group.type === 'out'}`,
+    'enable-restart: true',
     'enable-upgrade: true',
-    'enable-terminal: false',
+    'enable-terminal: true',
+    'enable-uninstall: true',
   ].join('\n') + '\n'
 }
 

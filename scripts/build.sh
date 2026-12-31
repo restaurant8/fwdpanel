@@ -29,6 +29,11 @@ write_checksums() {
   checksums "$@" > SHA256SUMS
 }
 
+echo "== SSH 菜单更新器"
+mkdir -p release
+bash scripts/build-menu.sh > release/update-menu.sh
+bash -n release/update-menu.sh
+
 echo "== 前端"
 (cd frontend && npm ci --no-audit --no-fund --silent && npm run build --silent)
 mkdir -p backend/webdist
@@ -69,7 +74,7 @@ IFS= read -r TOKEN <&3 || { echo "未读取到对接密钥，请重新复制命�
 exec 3<&-
 set -- "$@" -t "$TOKEN"
 unset TOKEN
-export TERMINAL=0 DOWNLOAD_ROUTE=panel DOWNLOAD_HOST="$2" CHECK_PANEL=0
+export DOWNLOAD_ROUTE=panel DOWNLOAD_HOST="$2" CHECK_PANEL=0
 JOIN
     awk '$2 ~ /^nodeclient_linux_(amd64|amd64v3|arm64)$/ {
       sub(/^nodeclient_/, "", $2)
@@ -96,7 +101,7 @@ for arch in amd64 arm64; do
   rm -rf "$tmp"
 done
 cp scripts/panel-install.sh release/install.sh
-(cd release && write_checksums install.sh fwdpanel_linux_{amd64,arm64}.tar.gz nodeclient_linux_{amd64,amd64v3,arm64}.tar.gz)
+(cd release && write_checksums install.sh update-menu.sh fwdpanel_linux_{amd64,arm64}.tar.gz nodeclient_linux_{amd64,amd64v3,arm64}.tar.gz)
 
 echo
 echo "完成:"

@@ -63,11 +63,25 @@ export default function Status() {
   useEffect(() => { void load() }, [load])
   useVisibleInterval(load, 3000)
 
-  const confirmTerminal = (node: StatusNode) => modal.confirm({
-    title: `打开「${node.name}」的在线终端？`,
-    content: '命令将以节点服务的系统权限执行，通常为 root。请先核对节点身份，使用后关闭窗口。',
-    okText: '确认打开', cancelText: '取消', onOk: () => setTerm(node),
-  })
+  const confirmTerminal = (node: StatusNode) => {
+    if (!node.online || !node.terminal) {
+      modal.info({
+        title: `「${node.name}」在线终端暂不可用`,
+        content: !node.online ? '节点已离线，请先检查节点服务和网络连接。'
+          : !node.control_connected ? '节点控制连接尚未建立，请检查节点到面板的连接，等待重新上线。'
+          : <>
+            <p>节点未上报终端授权。请在节点服务器执行 <code>fwd</code>，选择该节点，再进入「8 配置与高级操作 → 6 在线终端 → 1 允许」。保存会重启节点并中断转发。</p>
+            <p>仅支持可信 HTTPS 或直连本机面板。系统禁用远程执行时无法开启。</p>
+          </>,
+      })
+      return
+    }
+    modal.confirm({
+      title: `打开「${node.name}」的在线终端？`,
+      content: '命令将以节点服务的系统权限执行，通常为 root。请先核对节点身份，使用后关闭窗口。',
+      okText: '确认打开', cancelText: '取消', onOk: () => setTerm(node),
+    })
+  }
 
   const saveCapacity = async () => {
     if (!capacityOf || !validCapacity || savingCapacity) return
@@ -243,7 +257,10 @@ export default function Status() {
                                   setNote(n.note)
                                   setNoteOf(n)
                                 })}
-                                {n.terminal && iconBtn('在线终端', <CodeOutlined />, () => confirmTerminal(n))}
+                                <Tooltip title={n.online && n.terminal ? '在线终端' : '在线终端不可用，点击查看原因'}>
+                                  <Button size="small" className="probe-terminal-button" aria-label={'在线终端 · ' + n.name}
+                                    icon={<CodeOutlined />} onClick={() => confirmTerminal(n)}>终端</Button>
+                                </Tooltip>
                                 {iconBtn('详情与本机授权', <InfoCircleOutlined />, () => setDetail(detailId === n.id ? null : n.id))}
                                 {(n.uninstalling || (n.online && n.uninstall_enabled && n.service_name && n.server_ip)) && (
                                   <Tooltip title={n.uninstalling ? '卸载中，等待节点回报' : '卸载节点端'}>

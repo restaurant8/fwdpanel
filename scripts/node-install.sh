@@ -11,9 +11,9 @@
 # CHECK_PANEL=1 在全新在线安装前验证面板连通性。离线部署及已有服务跳过。
 # NODE_SHA256 可固定裸程序 SHA256。也可按架构设置 NODE_SHA256_LINUX_AMD64、_AMD64V3、_ARM64。
 # 离线升级：NO_DOWNLOAD=1 S=nodeclient bash nodeclient_pkg/install.sh rel_nodeclient update
-# 新服务默认允许面板滚动升级，传 -enable-upgrade=false 可关闭。升级已有服务保留原授权。
-# 远程重启独立授权，默认关闭，传 -enable-restart 可开启。
-# 在线终端和远程卸载独立授权。所有安装方式默认关闭，需明确指定 TERMINAL=1 或 -enable-uninstall。
+# 新服务默认允许面板管理员重启、升级、打开在线终端和卸载。仅对可信面板开放。
+# 可逐项传 -enable-restart=false、-enable-upgrade=false、-enable-terminal=false、-enable-uninstall=false。
+# TERMINAL=0 仍禁用在线终端。升级已有服务保留原授权。
 # OPT=1 和 TOOLS=1 分别启用网络优化、工具安装。
 set +x
 set -e
@@ -120,6 +120,91 @@ fwd_trusted_path() {
   (( (8#$mode & 022) == 0 ))
 }
 
+# 三种菜单共用显示函数。管道和纯文本终端不输出颜色或光标控制码。
+fwd_theme() {
+  local cols=80 size
+  FWD_RESET= FWD_LOGO= FWD_ACCENT= FWD_BOLD= FWD_OK= FWD_WARN= FWD_BAD= FWD_DIM=
+  if [[ -t 1 && -n $TERM && $TERM != dumb && -z ${NO_COLOR+x} ]]; then
+    FWD_RESET=$'\033[0m' FWD_LOGO=$'\033[1;30;46m' FWD_ACCENT=$'\033[1;36m' FWD_BOLD=$'\033[1m'
+    FWD_OK=$'\033[1;32m' FWD_WARN=$'\033[1;33m' FWD_BAD=$'\033[1;31m' FWD_DIM=$'\033[2m'
+  fi
+  if [[ -t 0 ]]; then
+    size="$(stty size 2>/dev/null)" || size=
+    cols=${size##* }
+    [[ $cols =~ ^[1-9][0-9]{1,3}$ ]] || cols=${COLUMNS:-40}
+  fi
+  FWD_WIDE=0
+  if [[ $cols =~ ^[1-9][0-9]{1,3}$ ]] && (( cols >= 64 )); then FWD_WIDE=1; fi
+}
+
+fwd_head() {
+  fwd_theme
+  printf '\n  %s FWD %s  %s%s%s\n' "$FWD_LOGO" "$FWD_RESET" "$FWD_BOLD" "$1" "$FWD_RESET"
+  if [[ -n $2 ]]; then printf '  %s%s%s\n' "$FWD_ACCENT" "$2" "$FWD_RESET"; fi
+}
+
+fwd_section() {
+  printf '\n  %s── %s%s\n' "${2:-$FWD_ACCENT}" "$1" "$FWD_RESET"
+}
+
+fwd_item() {
+  local tone=${4:-$FWD_ACCENT}
+  printf '  %s%2s)%s %s' "$tone" "$1" "$FWD_RESET" "$2"
+  if [[ $FWD_WIDE == 1 && -n $3 ]]; then printf '   %s%s%s' "$FWD_DIM" "$3" "$FWD_RESET"; fi
+  printf '\n'
+}
+
+fwd_prompt() {
+  printf '\n  %s 0)%s %s' "$FWD_ACCENT" "$FWD_RESET" "$1"
+  if [[ $2 == refresh ]]; then printf '     %sR)%s 刷新状态' "$FWD_ACCENT" "$FWD_RESET"; fi
+  printf '\n  %s请输入编号%s [0] > ' "$FWD_BOLD" "$FWD_RESET"
+}
+
+fwd_warn() { printf '  %s! %s%s\n' "$FWD_WARN" "$1" "$FWD_RESET"; }
+
+# 只读取 systemd 的枚举值，不打印启动命令和环境变量。
+fwd_state() {
+  local label tone
+  case "$(systemctl show --property=ActiveState --value "$1" 2>/dev/null)" in
+    active) label=运行中; tone=$FWD_OK ;;
+    inactive) label=已停止; tone=$FWD_WARN ;;
+    failed) label=启动失败; tone=$FWD_BAD ;;
+    activating) label=启动中; tone=$FWD_WARN ;;
+    deactivating) label=停止中; tone=$FWD_WARN ;;
+    reloading) label=重载中; tone=$FWD_WARN ;;
+    *) label=状态未知; tone=$FWD_WARN ;;
+  esac
+  printf '%s%s%s' "$tone" "$label" "$FWD_RESET"
+}
+
+fwd_summary() {
+  local boot=未开启或未知
+  if systemctl is-enabled --quiet "$1" >/dev/null 2>&1; then boot=已开启; fi
+  printf '  %s' "$(fwd_state "$1")"
+  if [[ -n $2 ]]; then printf '    版本 %sv%s%s' "$FWD_BOLD" "${2#v}" "$FWD_RESET"; fi
+  if [[ $FWD_WIDE != 1 ]]; then printf '\n'; fi
+  printf '  自启 %s\n' "$boot"
+}
+
+fwd_ui_functions() {
+  declare -f fwd_theme fwd_head fwd_section fwd_item fwd_prompt fwd_warn fwd_state fwd_summary
+}
+
+manager_kind() {
+  local file=$1 dir=${1%/*} first mark
+  [[ -f $file && -d $dir && ${dir##*/} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] || return 1
+  fwd_trusted_path "$dir" && fwd_trusted_path "$file" || return 1
+  { IFS= read -r first && IFS= read -r mark; } < "$file" || return 1
+  [[ $first == '#!/bin/bash' ]] || return 1
+  if [[ $dir == /opt/fwdpanel && $mark == '# fwdpanel address manager' ]]; then
+    echo '面板'
+  elif [[ $mark == '# fwdpanel node manager' ]]; then
+    echo "节点  ${dir##*/}"
+  else
+    return 1
+  fi
+}
+
 fwd_install_launcher() (
   set +e
   local bin=/usr/local/bin target tmp old line
@@ -136,23 +221,11 @@ fwd_install_launcher() (
   trap 'rm -f -- "$tmp"' EXIT
   {
     printf '%s\n' '#!/bin/bash' '# fwdpanel service selector' 'set +x' 'umask 077'
-    declare -f fwd_trusted_path
+    declare -f fwd_trusted_path manager_kind
+    fwd_ui_functions
     cat <<'FWD_SELECTOR'
 if [[ $(id -u) != 0 ]]; then echo '请使用 root 登录后再输入 fwd。'; exit 1; fi
-manager_kind() {
-  local file=$1 dir=${1%/*} first mark
-  [[ -f $file && -d $dir && ${dir##*/} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] || return 1
-  fwd_trusted_path "$dir" && fwd_trusted_path "$file" || return 1
-  { IFS= read -r first && IFS= read -r mark; } < "$file" || return 1
-  [[ $first == '#!/bin/bash' ]] || return 1
-  if [[ $dir == /opt/fwdpanel && $mark == '# fwdpanel address manager' ]]; then
-    echo '面板'
-  elif [[ $mark == '# fwdpanel node manager' ]]; then
-    echo "节点  ${dir##*/}"
-  else
-    return 1
-  fi
-}
+selected=0
 while :; do
   fwd_trusted_path /opt || { echo '请检查 /opt 的属主及写入权限。'; exit 1; }
   files=() labels=()
@@ -166,19 +239,35 @@ while :; do
   done
   case ${#files[@]} in
     0) echo '没有找到可管理的本机服务。请先用本项目的安装器安装或更新服务。'; exit 1 ;;
-    1) exec bash "${files[0]}" ;;
+    1) if [[ $selected == 0 ]]; then exec bash "${files[0]}"; fi ;;
   esac
-  printf '\n===== fwdpanel 本机管理 =====\n'
-  for i in "${!labels[@]}"; do printf '  %d) %s\n' "$((i+1))" "${labels[i]}"; done
-  printf '  0) 退出\n请输入服务编号 [0] '
+  fwd_head '本机管理' "共 ${#files[@]} 个服务"
+  fwd_section '选择服务'
+  for i in "${!labels[@]}"; do
+    label=${labels[i]}
+    dir=${files[i]%/*}
+    printf '  %s%2d)%s %s' "$FWD_ACCENT" "$((i+1))" "$FWD_RESET" "$label"
+    if [[ -t 1 ]]; then
+      if [[ $label == 面板 && -d $dir/.removed ]]; then
+        printf '   %s已保留数据%s' "$FWD_WARN" "$FWD_RESET"
+      else
+        printf '   %s' "$(fwd_state "${dir##*/}.service")"
+      fi
+    fi
+    printf '\n'
+  done
+  fwd_prompt '退出' refresh
   IFS= read -r n || exit 0
-  [[ -n $n && $n != 0 ]] || exit 0
+  case "$n" in 0|''|q|Q) exit 0 ;; r|R) continue ;; esac
   if [[ ! $n =~ ^[1-9][0-9]{0,5}$ ]] || (( n > ${#files[@]} )); then
-    echo '请从上方列表选择编号。'; continue
+    fwd_warn '请从上方列表选择编号。'; continue
   fi
   file=${files[n-1]}
   manager_kind "$file" >/dev/null || continue
-  bash "$file" || echo '本次管理操作未完成。'
+  FWD_SELECTOR_ACTIVE=1 bash "$file" || fwd_warn '本次管理操作未完成。'
+  # 卸载后只剩一个服务时也先返回列表，避免直接进入另一个服务。
+  selected=1
+
 done
 FWD_SELECTOR
   } > "$tmp" || exit 1
@@ -217,11 +306,13 @@ parse_args() {
   TOKEN=""
   ROLE=入口
   TERMINAL_ARG=""
-  UPGRADE_EXPLICIT=0
+  UPGRADE_EXPLICIT=0 RESTART_EXPLICIT=0 UNINSTALL_EXPLICIT=0
   while [ "$#" -gt 0 ]; do
     case "${1#-}" in
       o | -o | is-outbound | -is-outbound | o=true | -o=true | is-outbound=true | -is-outbound=true) ROLE=出口 ;;
       enable-upgrade | -enable-upgrade | enable-upgrade=* | -enable-upgrade=*) UPGRADE_EXPLICIT=1 ;;
+      enable-restart | -enable-restart | enable-restart=* | -enable-restart=*) RESTART_EXPLICIT=1 ;;
+      enable-uninstall | -enable-uninstall | enable-uninstall=* | -enable-uninstall=*) UNINSTALL_EXPLICIT=1 ;;
       enable-terminal | -enable-terminal) TERMINAL_ARG=true ;;
       enable-terminal=* | -enable-terminal=*) TERMINAL_ARG="${1#*=}" ;;
       u | -u | panel | -panel | base-url | -base-url) PANEL="${2:-}"; shift ;;
@@ -243,6 +334,7 @@ ask_secret() {
   IFS= read -rsp "$1" REPLY </dev/tty || fail "未读取到输入，已取消"
   echo
 }
+# BEGIN FWD_NODE_PATHS
 has_service_line() {
   # 补装依赖前就要识别同名服务，此时 grep 可能尚未安装。
   local line
@@ -263,6 +355,7 @@ node_owned_uninstall() {
     { has_service_line "$1" "systemctl disable --now $NAME 2>/dev/null" &&
       has_service_line "$1" "rm -rf $DIR /opt/$NAME.uninstall.sh"; }
 }
+# END FWD_NODE_PATHS
 
 # 没有用 S= 指定服务名、又是在终端里运行时进入引导模式；否则不提问
 NAME="${S:-}"
@@ -356,16 +449,10 @@ elif [ "$GUIDED" = 1 ] && [ "$#" = 0 ]; then
   fi
   unset REPLY
 fi
-DEFAULT_UPGRADE=0
+menu_defaults=()
 if [ "$MODE" = install ]; then
   [[ $PANEL =~ ^https?://[^[:space:][:cntrl:]]+$ && $PANEL != *@* ]] || fail "请用 -u 或 -panel 指定完整面板地址"
   [[ -n $TOKEN && $TOKEN != -* ]] || fail "缺少 -t 或 -token 对接密钥"
-  # 仅为新服务设置默认值。重复运行安装器不能给旧节点补授远程权限。
-  if [[ ! -f $DIR/start.sh && $UPGRADE_EXPLICIT == 0 ]]; then
-    DEFAULT_UPGRADE=1
-    echo '新装节点默认允许面板滚动升级，管理员可替换节点程序。仅支持可信 HTTPS 或直连本机面板。'
-    echo '可在 fwd → 配置与高级操作（8）→ 滚动升级（5）中关闭。'
-  fi
   case "${TERMINAL:-}" in
     '') ;;
     1 | y | Y | yes | YES | true | TRUE) TERMINAL=1 ;;
@@ -377,6 +464,31 @@ if [ "$MODE" = install ]; then
       esac ;;
     *) fail "请用 TERMINAL=0 禁用在线终端或 TERMINAL=1 启用" ;;
   esac
+  # 默认值只写入新服务的本机菜单区。已有服务和显式开关均优先。
+  if [[ ! -f $DIR/start.sh ]]; then
+    echo '新装节点仅向可信 HTTPS 或直连本机的面板开放以下默认授权。'
+    if [[ $RESTART_EXPLICIT == 0 ]]; then
+      menu_defaults+=( -enable-restart=true )
+      echo '  远程重启  管理员可重启节点进程，中断转发。'
+    fi
+    if [[ $UPGRADE_EXPLICIT == 0 ]]; then
+      menu_defaults+=( -enable-upgrade=true )
+      echo '  滚动升级  管理员可替换节点程序。'
+    fi
+    if [[ -z ${TERMINAL:-} && -z $TERMINAL_ARG ]]; then
+      menu_defaults+=( -enable-terminal=true )
+      echo '  在线终端  管理员可使用节点权限执行命令，通常为 root。'
+    fi
+    if [[ $UNINSTALL_EXPLICIT == 0 ]]; then
+      menu_defaults+=( -enable-uninstall=true )
+      echo '  远程卸载  管理员可删除本机节点程序和配置。'
+    fi
+    if (( ${#menu_defaults[@]} )); then
+      echo '只在信任面板及其管理员时继续。可取消并在部署设置中逐项关闭，或安装后用 fwd → 8 调整。'
+    else
+      echo '  无默认授权，按显式安装参数配置。'
+    fi
+  fi
 fi
 if [ -n "${NYA_PROXY:-}" ]; then
   [[ $NYA_PROXY =~ ^(https?|socks5h?|ss|trojan|tuic)://[^[:space:][:cntrl:]]+$ ]] ||
@@ -386,14 +498,6 @@ fi
 if [ "$GUIDED" = 1 ]; then
   if [ "$MODE" = install ]; then
     echo "即将安装${ROLE}节点 $NAME 到 $DIR"
-    if [[ -z ${TERMINAL:-} && -z $TERMINAL_ARG ]]; then
-      selection="$(ask '允许面板管理员通过在线终端以 root 执行命令？[y/N] ' n)"
-      case "$selection" in
-        y|Y|yes|YES) TERMINAL=1 ;;
-        n|N|no|NO) TERMINAL=0 ;;
-        *) fail "请输入 y 或 n，已取消" ;;
-      esac
-    fi
   else
     echo "即将升级 $NAME，保留启动参数。"
   fi
@@ -523,6 +627,7 @@ case "$(uname -m)" in
 esac
 
 # 只匹配一个确切文件名，不用远程清单里的路径打开其它本地文件。
+# BEGIN FWD_NODE_DIGEST
 manifest_digest() {
   awk -v target="$2" '
     $2 == target || $2 == "*" target { count++; if (NF != 2) bad=1; sum=$1 }
@@ -534,6 +639,8 @@ verify_digest() {
   digest="$(sha256sum < "$1")" || return 1
   [[ ${digest%% *} == "$(printf %s "$2" | tr A-F a-f)" ]]
 }
+# END FWD_NODE_DIGEST
+
 download_curl() {
   # 不读 .curlrc，不把代理凭据放进参数或日志。未指定安装代理时沿用 curl 原生环境。
   if [ -n "${INSTALL_PROXY:-}" ]; then
@@ -704,14 +811,14 @@ if [ "$MODE" = install ]; then
     [ -z "${UUID:-}" ] || printf 'export UUID=%q\n' "$UUID"
     echo '[ ! -e ./env.sh ] || . ./env.sh || exit 1'
     # 默认值与本机菜单共用一份配置，之后可直接替换或撤销。
-    if [ "$DEFAULT_UPGRADE" = 1 ]; then
+    if (( ${#menu_defaults[@]} )); then
       echo 'fwd_menu_args=()'
-      echo 'fwd_menu_args+=( -enable-upgrade=true )'
+      printf 'fwd_menu_args+=( %s )\n' "${menu_defaults[@]}"
     fi
     printf 'exec ./nodeclient'
     printf ' %q' "$@"
     if [[ ${TERMINAL:-0} = 1 && -z $TERMINAL_ARG ]]; then printf ' -enable-terminal'; fi
-    if [ "$DEFAULT_UPGRADE" = 1 ]; then printf ' "${fwd_menu_args[@]}"'; fi
+    if (( ${#menu_defaults[@]} )); then printf ' "${fwd_menu_args[@]}"'; fi
     echo
   } > "$STAGE/start.sh"
   chmod 700 "$STAGE/start.sh"
@@ -745,17 +852,7 @@ UN
 chmod 700 "$STAGE/uninstall"
 
 # 本机菜单随程序一起生成，与安装器共用校验函数，不带安装参数或凭据。
-{
-  echo '#!/bin/bash'
-  echo '# fwdpanel node manager'
-  echo 'set +x'
-  echo 'umask 077'
-  printf 'NAME=%q\nDIR=%q\nUNIT_PATH=%q\n' "$NAME" "$DIR" "$UNIT_PATH"
-  declare -f fail manifest_digest verify_digest fwd_trusted_path has_service_line node_owned_manager node_owned_uninstall
-  cat <<'NODE_MANAGER'
-UNIT="$NAME.service"
-set -o pipefail
-unset NYA_PROXY INSTALL_PROXY REPLY BASH_ENV ENV
+# BEGIN FWD_NODE_MANAGER
 node_check() {
   local path overrides fragment
   [[ -d $DIR && $DIR == "/opt/$NAME" && $UNIT_PATH == "/etc/systemd/system/$UNIT" &&
@@ -774,6 +871,19 @@ node_check() {
     /^[[:space:]]*WorkingDirectory[[:space:]]*=/ { if ($0 != "WorkingDirectory=" d) bad=1; dirs++ }
     END { if (bad || starts!=1 || dirs!=1) exit 1 }' "$UNIT_PATH"
 }
+write_node_manager() {
+  echo '#!/bin/bash'
+  echo '# fwdpanel node manager'
+  echo 'set +x'
+  echo 'umask 077'
+  printf 'NAME=%q\nDIR=%q\nUNIT_PATH=%q\n' "$NAME" "$DIR" "$UNIT_PATH"
+  fwd_ui_functions
+  declare -f fail manifest_digest verify_digest fwd_trusted_path has_service_line node_owned_manager node_owned_uninstall
+  declare -f node_check
+  cat <<'NODE_MANAGER'
+UNIT="$NAME.service"
+set -o pipefail
+unset NYA_PROXY INSTALL_PROXY REPLY BASH_ENV ENV
 node_can_change() {
   node_check || { echo '节点路径、权限或服务定义有变化，请先核对。'; return 1; }
   if compgen -G "$DIR/nodeclient.rollout-*" >/dev/null; then
@@ -788,14 +898,14 @@ node_active_state() {
 }
 node_approve() {
   local answer
-  echo "$1"
-  printf '输入 1 确认，直接回车取消 [取消] '
+  fwd_warn "$1"
+  printf '  输入 1 确认，直接回车取消 [取消] > '
   if IFS= read -r answer && [[ $answer == 1 ]]; then return 0; fi
   echo '已取消。'
   return 1
 }
 node_confirm() {
-  echo "$1"
+  fwd_warn "$1"
   node_approve "保存后，正在运行的 $NAME 会重新加载配置并重启，现有转发连接会中断。已停止的节点只保存，不会自动启动。"
 }
 node_restart() {
@@ -914,14 +1024,17 @@ node_show_proxy() {
 node_proxy() (
   local action value status tmp message
   export -n value
+  fwd_head '节点 / 通信代理' "$UNIT"
   node_show_proxy
-  echo '显式通信代理仅用于连接面板，并关闭公网地址探测。请按需配置对外地址。业务转发不走该代理，暂停或清除后面板通信仍可能使用系统代理。'
-  echo '  1) 添加或修改代理，立即启用'
-  echo '  2) 启用已保存的代理'
-  echo '  3) 暂停代理，保留链接供下次启用'
-  echo '  4) 清除菜单保存的代理链接'
-  echo '  5) 重新加载配置并重启节点'
-  printf '  0) 返回\n请输入编号 [0] '
+  fwd_section '面板连接'
+  fwd_item 1 '添加或修改代理' '保存并启用'
+  fwd_item 2 '启用已保存的代理'
+  fwd_item 3 '暂停代理' '保留已保存的链接'
+  fwd_item 4 '清除已保存的链接' '清除后需要重新输入' "$FWD_WARN"
+  fwd_item 5 '重载配置并重启节点' '中断当前转发' "$FWD_WARN"
+  printf '\n  仅代理面板通信，不代理业务转发。\n  启用后会关闭公网地址探测。\n  暂停或清除后仍可能使用系统代理。\n'
+  fwd_prompt '返回节点菜单'
+
   IFS= read -r action || exit 0
   status="$(node_proxy_state)" || fail '无法读取当前配置。'
   case "$action" in
@@ -990,11 +1103,13 @@ node_newer() {
 }
 node_upgrade() (
   local action folder file arch machine tmp current next digest before
-  echo '推荐在面板「批量管理」选择此节点，发起滚动升级并查看验证结果。'
-  echo '支持热升级的节点可保留现有连接；未开启时，请先确认没有活动连接。'
-  echo '  1) 查看面板升级步骤'
-  echo '  2) 使用本机已解压的离线节点包（重启会中断转发）'
-  printf '  0) 返回\n请输入编号 [0] '
+  fwd_head '节点 / 安全升级' "$UNIT"
+  fwd_section '选择升级方式'
+  fwd_item 1 '查看网页滚动升级步骤' '推荐先在批量管理中预检'
+  fwd_item 2 '使用已解压的离线包' '重启会中断现有转发' "$FWD_WARN"
+  printf '\n  不支持热升级时，请先确认没有活动连接。\n'
+  fwd_prompt '返回节点菜单'
+
   IFS= read -r action || exit 0
   case "$action" in
     1) echo '先升级面板，再到批量管理选择已授权升级且在线的节点。先选一台，检查预检结果后创建升级计划。'
@@ -1051,6 +1166,8 @@ node_upgrade() (
 )
 node_uninstall() {
   local name state file script="/opt/$NAME.uninstall.sh"
+  fwd_head '节点 / 卸载' "$UNIT"
+  fwd_section '此操作不可撤销' "$FWD_BAD"
   echo "将停止并删除本机节点 $NAME，立即中断全部转发连接。"
   echo '将删除本节点的程序、启动配置、通信代理、默认身份和本地恢复记录。请提前备份。'
   node_approve '只卸载当前节点，其他服务、面板和系统网络设置保留。此操作不可撤销。' || return 0
@@ -1079,7 +1196,7 @@ node_uninstall() {
   exit 0
 }
 node_menu() {
-  local choice
+  local choice version
   [[ $(id -u) == 0 ]] || fail '请用 root 登录后再打开菜单。'
   [[ $0 == "$DIR/manage.sh" && ${BASH_SOURCE[0]} == "$0" && $NAME =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] ||
     fail '请使用 fwd 打开本机节点菜单。'
@@ -1094,31 +1211,38 @@ node_menu() {
   if [[ $# == 1 && $1 == uninstall ]]; then node_uninstall; return; fi
   [[ $# == 0 ]] || fail '请直接使用 fwd 打开菜单。'
   while :; do
-    printf '\n===== 本机节点管理  %s =====\n' "$NAME"
-    echo '  1) 查看版本与运行状态'
-    echo '  2) 启动节点'
-    echo '  3) 停止节点'
-    echo '  4) 重新加载配置并重启'
-    echo '  5) 查看故障摘要（隐藏原始日志）'
-    echo '  6) 通信代理（配置、启用、暂停、清除）'
-    echo '  7) 安全升级'
-    echo '  8) 配置与高级操作'
-    echo '  9) 卸载此节点'
-    printf '  0) 返回或退出\n请输入编号 [0] '
+    fwd_head '节点管理' "$UNIT"
+    version="$(node_version "$DIR/nodeclient" </dev/null)" || version=
+    fwd_summary "$UNIT" "$version"
+    fwd_section '服务操作'
+    fwd_item 1 '状态详情' '版本、自启、通信代理'
+    fwd_item 2 '启动节点'
+    fwd_item 3 '停止节点' '中断当前转发' "$FWD_WARN"
+    fwd_item 4 '重启节点' '重载配置并中断当前转发' "$FWD_WARN"
+    fwd_section '运维与授权'
+    fwd_item 5 '故障摘要' '只显示异常次数和排查建议'
+    fwd_item 6 '通信代理' '配置、启用、暂停或清除'
+    fwd_item 7 '安全升级' '面板滚动升级或本机离线升级'
+    fwd_item 8 '配置与高级操作' '滚动升级、在线终端等授权'
+    fwd_section '危险操作' "$FWD_BAD"
+    fwd_item 9 '卸载此节点' '删除本机程序和配置' "$FWD_BAD"
+    if [[ $FWD_SELECTOR_ACTIVE == 1 ]]; then fwd_prompt '返回服务列表' refresh; else fwd_prompt '退出' refresh; fi
+
     IFS= read -r choice || return 0
-    [[ -n $choice && $choice != 0 ]] || return 0
+    case "$choice" in 0|''|q|Q) return 0 ;; esac
     node_check || fail '安装或权限有变化，请重新打开菜单。'
     case "$choice" in
-      1) node_status ;;
+      r|R) continue ;;
+      1) fwd_head '节点 / 状态详情'; node_status ;;
       2) node_control start ;;
       3) node_control stop ;;
       4) node_control restart ;;
-      5) node_diagnose ;;
+      5) fwd_head '节点 / 故障摘要'; node_diagnose ;;
       6) node_proxy ;;
       7) node_upgrade ;;
       8) fwd_node_settings ;;
       9) node_uninstall ;;
-      *) echo '请从上方菜单选择一个数字。' ;;
+      *) fwd_warn '请输入 0 至 9 之间的数字，或 R 刷新。' ;;
     esac
   done
 }
@@ -1182,24 +1306,45 @@ node_local_option() (
     END { if (found!=1) exit 1 }' "$DIR/start.sh" > "$tmp" || fail '启动脚本含有自定义设置，已保留原文件。'
   node_apply "$tmp" start.sh
 )
+# 只展示本机菜单保存的固定布尔项，绝不加载、执行或回显启动命令。
+node_permission() {
+  local n="$1" label="$2" key="$3" value='按启动参数' tone="$FWD_ACCENT"
+  if grep -Fxq "fwd_menu_args+=( -$key=true )" "$DIR/start.sh"; then
+    value=允许
+    tone=$FWD_WARN
+  elif grep -Fxq "fwd_menu_args+=( -$key=false )" "$DIR/start.sh"; then
+    value=禁止
+  fi
+  fwd_item "$n" "$label  [$value]" "" "$tone"
+}
 fwd_node_settings() (
   local item choice key name val
-  echo '节点本机设置。转发规则、备用地址和调度请在网页管理。'
-  echo '  1) 面板失联，手动指定 HTTPS 地址'
-  echo '  2) 撤销菜单指定的地址，恢复原配置'
-  echo '  3) 面板失联后，节点重启时能使用多久以内的缓存'
-  echo '  4) 允许或禁止网页远程重启'
-  echo '  5) 允许或禁止网页滚动升级'
-  echo '  6) 允许或禁止网页在线终端'
-  echo '  7) 允许或禁止网页远程卸载'
-  printf '  0) 返回\n请输入编号 [0] '
+  fwd_head '节点 / 配置与高级操作' "$UNIT"
+  fwd_section '失联恢复'
+  fwd_item 1 '指定 HTTPS 面板地址' '仅在面板失联时使用'
+  fwd_item 2 '撤销指定地址' '恢复原配置和迁移记录'
+  fwd_item 3 '设置缓存有效期' '仅影响失联后重新启动'
+  fwd_section '网页远程授权'
+  node_permission 4 '远程重启' enable-restart
+  node_permission 5 '滚动升级' enable-upgrade
+  node_permission 6 '在线终端' enable-terminal
+  node_permission 7 '远程卸载' enable-uninstall
+  printf '\n  显示本机菜单设置，实际能力以面板为准。\n'
+  fwd_prompt '返回节点菜单'
+
   IFS= read -r item || exit 0
   case "$item" in
     1) node_recover_address manual; exit ;;
     2) node_recover_address auto; exit ;;
     3)
       echo '只影响失联后重新启动的节点，过期的缓存无法恢复。已运行的转发不会按此时间停止。'
-      printf '1) 关闭恢复  2) 6 小时  3) 24 小时（默认）  4) 3 天  5) 7 天  0) 返回 [0] '
+      fwd_section '缓存有效期'
+      fwd_item 1 '关闭恢复'
+      fwd_item 2 '6 小时'
+      fwd_item 3 '24 小时（默认）'
+      fwd_item 4 '3 天'
+      fwd_item 5 '7 天'
+      fwd_prompt '返回节点菜单'
       IFS= read -r choice || exit 0
       case "$choice" in
         1) val=0 ;; 2) val=6h ;; 3) val=24h ;; 4) val=72h ;; 5) val=168h ;;
@@ -1215,7 +1360,15 @@ fwd_node_settings() (
     *) fail '请选择列出的编号。' ;;
   esac
   echo '操作只影响这台节点。系统禁用远程执行时，允许选项不会生效。'
-  printf '1) 允许  2) 禁止  0) 返回 [0] '
+  fwd_section "$name"
+  if [[ $key == enable-terminal ]]; then
+    echo '  授权后在「节点状态（新）」的管理员视角'
+    echo '  打开节点操作中的「在线终端」。'
+    echo '  需可信 HTTPS 或直连本机面板。'
+  fi
+  fwd_item 1 '允许' '' "$FWD_WARN"
+  fwd_item 2 '禁止'
+  fwd_prompt '返回节点菜单'
   IFS= read -r choice || exit 0
   case "$choice" in
     1)
@@ -1236,7 +1389,9 @@ fwd_node_settings() (
 )
 NODE_SETTINGS
   echo 'node_menu "$@"'
-} > "$STAGE/manage.sh"
+}
+# END FWD_NODE_MANAGER
+write_node_manager > "$STAGE/manage.sh"
 bash -n "$STAGE/manage.sh"
 chmod 700 "$STAGE/manage.sh"
 

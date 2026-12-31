@@ -306,6 +306,7 @@ export interface StatusNode {
   upgrade_enabled?: boolean
   hot_block?: string
   terminal: boolean
+  control_connected?: boolean
   last_seen: string
   last_sync?: string
   service_name?: string

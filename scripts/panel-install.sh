@@ -122,6 +122,91 @@ fwd_trusted_path() {
   (( (8#$mode & 022) == 0 ))
 }
 
+# 三种菜单共用显示函数。管道和纯文本终端不输出颜色或光标控制码。
+fwd_theme() {
+  local cols=80 size
+  FWD_RESET= FWD_LOGO= FWD_ACCENT= FWD_BOLD= FWD_OK= FWD_WARN= FWD_BAD= FWD_DIM=
+  if [[ -t 1 && -n $TERM && $TERM != dumb && -z ${NO_COLOR+x} ]]; then
+    FWD_RESET=$'\033[0m' FWD_LOGO=$'\033[1;30;46m' FWD_ACCENT=$'\033[1;36m' FWD_BOLD=$'\033[1m'
+    FWD_OK=$'\033[1;32m' FWD_WARN=$'\033[1;33m' FWD_BAD=$'\033[1;31m' FWD_DIM=$'\033[2m'
+  fi
+  if [[ -t 0 ]]; then
+    size="$(stty size 2>/dev/null)" || size=
+    cols=${size##* }
+    [[ $cols =~ ^[1-9][0-9]{1,3}$ ]] || cols=${COLUMNS:-40}
+  fi
+  FWD_WIDE=0
+  if [[ $cols =~ ^[1-9][0-9]{1,3}$ ]] && (( cols >= 64 )); then FWD_WIDE=1; fi
+}
+
+fwd_head() {
+  fwd_theme
+  printf '\n  %s FWD %s  %s%s%s\n' "$FWD_LOGO" "$FWD_RESET" "$FWD_BOLD" "$1" "$FWD_RESET"
+  if [[ -n $2 ]]; then printf '  %s%s%s\n' "$FWD_ACCENT" "$2" "$FWD_RESET"; fi
+}
+
+fwd_section() {
+  printf '\n  %s── %s%s\n' "${2:-$FWD_ACCENT}" "$1" "$FWD_RESET"
+}
+
+fwd_item() {
+  local tone=${4:-$FWD_ACCENT}
+  printf '  %s%2s)%s %s' "$tone" "$1" "$FWD_RESET" "$2"
+  if [[ $FWD_WIDE == 1 && -n $3 ]]; then printf '   %s%s%s' "$FWD_DIM" "$3" "$FWD_RESET"; fi
+  printf '\n'
+}
+
+fwd_prompt() {
+  printf '\n  %s 0)%s %s' "$FWD_ACCENT" "$FWD_RESET" "$1"
+  if [[ $2 == refresh ]]; then printf '     %sR)%s 刷新状态' "$FWD_ACCENT" "$FWD_RESET"; fi
+  printf '\n  %s请输入编号%s [0] > ' "$FWD_BOLD" "$FWD_RESET"
+}
+
+fwd_warn() { printf '  %s! %s%s\n' "$FWD_WARN" "$1" "$FWD_RESET"; }
+
+# 只读取 systemd 的枚举值，不打印启动命令和环境变量。
+fwd_state() {
+  local label tone
+  case "$(systemctl show --property=ActiveState --value "$1" 2>/dev/null)" in
+    active) label=运行中; tone=$FWD_OK ;;
+    inactive) label=已停止; tone=$FWD_WARN ;;
+    failed) label=启动失败; tone=$FWD_BAD ;;
+    activating) label=启动中; tone=$FWD_WARN ;;
+    deactivating) label=停止中; tone=$FWD_WARN ;;
+    reloading) label=重载中; tone=$FWD_WARN ;;
+    *) label=状态未知; tone=$FWD_WARN ;;
+  esac
+  printf '%s%s%s' "$tone" "$label" "$FWD_RESET"
+}
+
+fwd_summary() {
+  local boot=未开启或未知
+  if systemctl is-enabled --quiet "$1" >/dev/null 2>&1; then boot=已开启; fi
+  printf '  %s' "$(fwd_state "$1")"
+  if [[ -n $2 ]]; then printf '    版本 %sv%s%s' "$FWD_BOLD" "${2#v}" "$FWD_RESET"; fi
+  if [[ $FWD_WIDE != 1 ]]; then printf '\n'; fi
+  printf '  自启 %s\n' "$boot"
+}
+
+fwd_ui_functions() {
+  declare -f fwd_theme fwd_head fwd_section fwd_item fwd_prompt fwd_warn fwd_state fwd_summary
+}
+
+manager_kind() {
+  local file=$1 dir=${1%/*} first mark
+  [[ -f $file && -d $dir && ${dir##*/} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] || return 1
+  fwd_trusted_path "$dir" && fwd_trusted_path "$file" || return 1
+  { IFS= read -r first && IFS= read -r mark; } < "$file" || return 1
+  [[ $first == '#!/bin/bash' ]] || return 1
+  if [[ $dir == /opt/fwdpanel && $mark == '# fwdpanel address manager' ]]; then
+    echo '面板'
+  elif [[ $mark == '# fwdpanel node manager' ]]; then
+    echo "节点  ${dir##*/}"
+  else
+    return 1
+  fi
+}
+
 fwd_install_launcher() (
   set +e
   local bin=/usr/local/bin target tmp old line
@@ -138,23 +223,11 @@ fwd_install_launcher() (
   trap 'rm -f -- "$tmp"' EXIT
   {
     printf '%s\n' '#!/bin/bash' '# fwdpanel service selector' 'set +x' 'umask 077'
-    declare -f fwd_trusted_path
+    declare -f fwd_trusted_path manager_kind
+    fwd_ui_functions
     cat <<'FWD_SELECTOR'
 if [[ $(id -u) != 0 ]]; then echo '请使用 root 登录后再输入 fwd。'; exit 1; fi
-manager_kind() {
-  local file=$1 dir=${1%/*} first mark
-  [[ -f $file && -d $dir && ${dir##*/} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,241}$ ]] || return 1
-  fwd_trusted_path "$dir" && fwd_trusted_path "$file" || return 1
-  { IFS= read -r first && IFS= read -r mark; } < "$file" || return 1
-  [[ $first == '#!/bin/bash' ]] || return 1
-  if [[ $dir == /opt/fwdpanel && $mark == '# fwdpanel address manager' ]]; then
-    echo '面板'
-  elif [[ $mark == '# fwdpanel node manager' ]]; then
-    echo "节点  ${dir##*/}"
-  else
-    return 1
-  fi
-}
+selected=0
 while :; do
   fwd_trusted_path /opt || { echo '请检查 /opt 的属主及写入权限。'; exit 1; }
   files=() labels=()
@@ -168,19 +241,35 @@ while :; do
   done
   case ${#files[@]} in
     0) echo '没有找到可管理的本机服务。请先用本项目的安装器安装或更新服务。'; exit 1 ;;
-    1) exec bash "${files[0]}" ;;
+    1) if [[ $selected == 0 ]]; then exec bash "${files[0]}"; fi ;;
   esac
-  printf '\n===== fwdpanel 本机管理 =====\n'
-  for i in "${!labels[@]}"; do printf '  %d) %s\n' "$((i+1))" "${labels[i]}"; done
-  printf '  0) 退出\n请输入服务编号 [0] '
+  fwd_head '本机管理' "共 ${#files[@]} 个服务"
+  fwd_section '选择服务'
+  for i in "${!labels[@]}"; do
+    label=${labels[i]}
+    dir=${files[i]%/*}
+    printf '  %s%2d)%s %s' "$FWD_ACCENT" "$((i+1))" "$FWD_RESET" "$label"
+    if [[ -t 1 ]]; then
+      if [[ $label == 面板 && -d $dir/.removed ]]; then
+        printf '   %s已保留数据%s' "$FWD_WARN" "$FWD_RESET"
+      else
+        printf '   %s' "$(fwd_state "${dir##*/}.service")"
+      fi
+    fi
+    printf '\n'
+  done
+  fwd_prompt '退出' refresh
   IFS= read -r n || exit 0
-  [[ -n $n && $n != 0 ]] || exit 0
+  case "$n" in 0|''|q|Q) exit 0 ;; r|R) continue ;; esac
   if [[ ! $n =~ ^[1-9][0-9]{0,5}$ ]] || (( n > ${#files[@]} )); then
-    echo '请从上方列表选择编号。'; continue
+    fwd_warn '请从上方列表选择编号。'; continue
   fi
   file=${files[n-1]}
   manager_kind "$file" >/dev/null || continue
-  bash "$file" || echo '本次管理操作未完成。'
+  FWD_SELECTOR_ACTIVE=1 bash "$file" || fwd_warn '本次管理操作未完成。'
+  # 卸载后只剩一个服务时也先返回列表，避免直接进入另一个服务。
+  selected=1
+
 done
 FWD_SELECTOR
   } > "$tmp" || exit 1
@@ -196,6 +285,7 @@ fwd_menu_hint() {
 }
 # END FWD_MENU
 
+# BEGIN FWD_PANEL_MANAGER
 DIR=/opt/fwdpanel
 UNIT=/etc/systemd/system/fwdpanel.service
 
@@ -480,30 +570,30 @@ panel_version() {
 }
 
 panel_status() {
-  local state=已停止 boot=未开启 ip
+  local ip version
   if [[ -d $REMOVED && ! -e $UNIT ]]; then echo '面板已卸载，数据和原程序仍在本机。选 6 → 5 可恢复。'; return; fi
   if ! panel_owned "$UNIT" "$DIR/panel" 2>/dev/null; then
     echo '无法确认本机面板的服务配置或文件权限。为保护数据，暂不提供自动操作。'
     return
   fi
-  if systemctl is-active --quiet fwdpanel 2>/dev/null; then state=运行中
-  elif systemctl is-failed --quiet fwdpanel 2>/dev/null; then state=启动失败; fi
-  if systemctl is-enabled --quiet fwdpanel 2>/dev/null; then boot=已开启; fi
-  echo "面板  $state    版本  $(panel_version "$DIR/panel" || echo 未知)    开机自启  $boot"
+  version="$(panel_version "$DIR/panel")" || version=
+  fwd_summary fwdpanel.service "$version"
   if [[ -n $DOMAIN ]]; then
-    echo "浏览器入口  https://${DOMAIN%%,*}"
+    printf '  网页  https://%s\n' "${DOMAIN%%,*}"
   else
     ip="$(hostname -I 2>/dev/null || true)"
     ip="${ip%% *}"
     if [[ $ip =~ ^[0-9a-fA-F:]+$ && $ip == *:* ]]; then ip="[$ip]"
     elif [[ ! $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ip=服务器IP; fi
-    echo "本机入口  http://$ip:$PORT  （公网请换成服务器公网 IP，建议使用 HTTPS）"
+    echo "  网页  http://$ip:$PORT"
+    echo '  公网访问请换用公网 IP，建议使用 HTTPS。'
   fi
 }
 
 panel_confirm() {
   local answer
-  printf '%s 输入 y 确认，回车取消 [y/N] ' "$1"
+  fwd_warn "$1"
+  printf '  输入 y 确认，回车取消 [y/N] > '
   if ! IFS= read -r answer || [[ ! $answer =~ ^([yY]|[yY][eE][sS])$ ]]; then echo '已取消'; exit 0; fi
 }
 
@@ -527,11 +617,20 @@ panel_diagnose() {
 
 panel_emergency() {
   local option flag value
-  echo '----- 应急维护 -----'
-  echo '  1) 只换管理域名，保留旧域名和节点入口（已使用 HTTPS 时推荐）'
-  echo '  2) 重新设置全部 HTTPS 域名    3) 改为 HTTP 端口'
-  echo '  4) 找回管理员账号    5) 卸载或恢复（保留数据）    0) 返回'
-  printf '请选择 [0] '
+  fwd_head '面板 / 应急维护'
+  fwd_section '访问地址'
+  fwd_item 1 '只换管理域名' '保留旧域名和节点入口'
+  fwd_item 2 '重设全部 HTTPS 域名' '未列出的旧域名会失效' "$FWD_WARN"
+  fwd_item 3 '改用 HTTP 端口' '连接不加密' "$FWD_WARN"
+  fwd_section '账号与恢复'
+  fwd_item 4 '找回管理员账号'
+  if [[ -d $REMOVED ]]; then
+    fwd_item 5 '恢复已卸载的面板' '使用原程序与保留的数据' "$FWD_OK"
+  else
+    fwd_item 5 '卸载面板并保留数据' '可在此处恢复' "$FWD_BAD"
+  fi
+  fwd_prompt '返回面板菜单'
+
   IFS= read -r option || exit 0
   case "$option" in
     0|'') exit 0 ;;
@@ -636,9 +735,10 @@ panel_action() {
   local op
   case "$1" in
     1) [[ -f $UNIT ]] || return 0
+       fwd_head '面板 / 网页入口'
        echo '请在浏览器打开下方入口。站点设置、节点和用户管理都在网页的「管理」菜单。'
-       echo '升级前请备份配置和数据库，再到「仪表盘 → 版本 → 检查更新」。'; return ;;
-    5) panel_diagnose; return ;;
+       echo '升级前请备份配置和数据库，再到「管理 → 站点设置 → 版本升级 → 检查更新」。'; return ;;
+    5) fwd_head '面板 / 故障摘要'; panel_diagnose; return ;;
     6) panel_emergency; return ;;
   esac
   case "$1" in
@@ -657,22 +757,47 @@ panel_menu() {
   [[ ${BASH_SOURCE[0]} == "$DIR/manage.sh" && $0 == "$DIR/manage.sh" && $(id -u) == 0 ]] || fail '请以 root 输入 fwd 打开本机菜单。'
   unset MIGRATE BASH_ENV ENV CDPATH
   while :; do
-    printf '\n===== 面板管理 =====\n'
+    fwd_head '面板管理' 'fwdpanel.service'
     panel_status
-    echo '  1) 查看状态和网页入口    2) 启动    3) 停止    4) 重启'
-    echo '  5) 故障摘要    6) 应急维护（地址、账号、卸载或恢复）    0) 返回'
-    printf '请输入面板操作编号 [0] '
+    fwd_section '服务操作'
+    fwd_item 1 '查看面板入口' '访问地址与升级路径'
+    fwd_item 2 '启动面板服务'
+    fwd_item 3 '停止面板服务' '网页与节点管理将暂停' "$FWD_WARN"
+    fwd_item 4 '重启面板服务' '管理连接会短暂中断' "$FWD_WARN"
+    fwd_section '排查与恢复'
+    fwd_item 5 '故障摘要' '检查端口、证书、磁盘和数据库'
+    fwd_item 6 '应急维护' '改地址、找回账号、卸载或恢复'
+    if [[ $FWD_SELECTOR_ACTIVE == 1 ]]; then fwd_prompt '返回服务列表' refresh; else fwd_prompt '退出' refresh; fi
+
     IFS= read -r choice || return 0
     case "$choice" in
-      0|'') return 0 ;;
+      0|''|q|Q) return 0 ;;
+      r|R) continue ;;
       [1-6]) # 每次操作独立处理退出、失败和临时文件，完成后回到菜单。
         set +e
         (set -e; panel_action "$choice")
         set -e ;;
-      *) echo '请输入 0 至 6 之间的数字。' ;;
+      *) fwd_warn '请输入 0 至 6 之间的数字，或 R 刷新。' ;;
     esac
   done
 }
+
+write_panel_manager() {
+  echo '#!/bin/bash'
+  echo '# fwdpanel address manager'
+  echo 'set +x'
+  echo 'set -e'
+  echo 'umask 077'
+  printf 'DIR=%q\nUNIT=%q\n' "$DIR" "$UNIT"
+  fwd_ui_functions
+  declare -f fail fwd_trusted_path panel_lock normalize_domains select_address show_address check_service_paths \
+    rewrite_address check_managed_unit restore_address manage_address \
+    panel_unit panel_owned panel_version panel_status panel_confirm panel_diagnose panel_emergency \
+    panel_account panel_move panel_remove panel_action panel_menu
+  echo 'panel_lock'
+  echo 'panel_menu "$@"'
+}
+# END FWD_PANEL_MANAGER
 
 PORT="" DOMAIN="" ARGS="" KEEP_EXEC="" ADVANCED=0
 DATABASE=SQLite DB_DSN="" HA_ID="" NEW_ADMIN_PASSWORD="" REGISTER=true
@@ -1056,20 +1181,7 @@ chmod 700 "$TMP/panel"
 install_info "程序格式和 $ARCH 架构检查通过。"
 install_step 4 '准备数据目录、本机管理菜单和服务配置'
 # 生成独立的本机管理入口。兼容 bash <(curl ...) 启动。
-{
-  echo '#!/bin/bash'
-  echo '# fwdpanel address manager'
-  echo 'set +x'
-  echo 'set -e'
-  echo 'umask 077'
-  printf 'DIR=%q\nUNIT=%q\n' "$DIR" "$UNIT"
-  declare -f fail fwd_trusted_path panel_lock normalize_domains select_address show_address check_service_paths \
-    rewrite_address check_managed_unit restore_address manage_address \
-    panel_unit panel_owned panel_version panel_status panel_confirm panel_diagnose panel_emergency \
-    panel_account panel_move panel_remove panel_action panel_menu
-  echo 'panel_lock'
-  echo 'panel_menu "$@"'
-} > "$TMP/manage.sh"
+write_panel_manager > "$TMP/manage.sh"
 bash -n "$TMP/manage.sh"
 chmod 700 "$TMP/manage.sh"
 

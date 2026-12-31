@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-var version = "1.0.3"
+var version = "1.0.4"
 
 // localTunnelPort 是启动参数 -tunnel-port 指定的出口隧道端口，0 表示用设备组的设置。
 var localTunnelPort int
@@ -229,9 +229,9 @@ func main() {
 	name := flag.String("name", "", "节点名称，默认使用主机名")
 	hotUpgrade := flag.Bool("hot-upgrade", true, "允许滚动升级时交接 TCP 监听，需同时开启 enable-upgrade")
 	enableUpgrade := flag.Bool("enable-upgrade", false, "允许面板滚动升级本节点（安装器新装默认开启，仅 HTTPS 或直连本机面板）")
-	enableRestart := flag.Bool("enable-restart", false, "允许面板管理员重启本节点进程（默认关闭）")
-	enableUninstall := flag.Bool("enable-uninstall", false, "允许面板管理员远程卸载本节点（默认关闭，仅安装器托管的服务）")
-	enableTerm := flag.Bool("enable-terminal", false, "允许面板管理员通过在线终端在本机执行命令（以本进程的用户身份）")
+	enableRestart := flag.Bool("enable-restart", false, "允许面板管理员重启本节点进程（安装器新装默认开启）")
+	enableUninstall := flag.Bool("enable-uninstall", false, "允许面板管理员远程卸载本节点（安装器新装默认开启，仅限托管服务）")
+	enableTerm := flag.Bool("enable-terminal", false, "允许面板管理员通过在线终端在本机执行命令（安装器新装默认开启，以本进程的用户身份）")
 	weight := flag.Int("weight", 1, "（出口）负载均衡权重，默认 1")
 	advertise6 := flag.String("advertise6", "", "（出口）本机的 IPv6 地址，默认自动探测")
 	revPort := flag.Int("rev-port", 0, "（入口）反向隧道监听端口。设置后，内网里的出口可以主动连到本入口")
