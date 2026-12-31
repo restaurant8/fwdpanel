@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-var version = "0.23.0-dev"
+var version = "0.23.0"
 
 // localTunnelPort 是启动参数 -tunnel-port 指定的出口隧道端口，0 表示用设备组的设置。
 var localTunnelPort int

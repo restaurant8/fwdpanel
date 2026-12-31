@@ -1,3 +1,3 @@
 ```bash
-bash <(curl -fsSL https://github.com/restaurant8/fwdpanel/releases/download/v0.23.0-dev/install-command.txt)
+bash <(curl -fsSL https://github.com/restaurant8/fwdpanel/releases/latest/download/install-command.txt)
 ```

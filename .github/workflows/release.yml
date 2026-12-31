@@ -15,6 +15,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release versions
+        if: github.ref_type == 'tag'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -Fxq "var panelVersion = \"$version\"" backend/site.go
+          grep -Fxq "var nodeVersion = \"$version\"" backend/site.go
+          grep -Fxq "var version = \"$version\"" nodeclient/main.go
       - uses: actions/setup-go@v5
         with:
           go-version-file: backend/go.mod
@@ -42,23 +51,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           node scripts/release-install.mjs "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > release/install-command.txt
+          bash -n release/install-command.txt
+          (cd release && sha256sum -c SHA256SUMS && sha256sum -c sha256sums.txt)
           options=(--verify-tag)
-          case "$GITHUB_REF_NAME" in
-            *-dev|*-dev.*) options+=(--prerelease --latest=false) ;;
-          esac
+          if [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            options+=(--latest)
+          else
+            options+=(--prerelease --latest=false)
+          fi
           {
             if [[ -f "RELEASE-${GITHUB_REF_NAME#v}.md" ]]; then
               echo "[版本说明与升级注意事项](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/RELEASE-${GITHUB_REF_NAME#v}.md)"
               echo
             fi
-            if [[ "$GITHUB_REF_NAME" == v0.21.0-dev ]]; then
-              echo '本版本用于服务器测试。建议使用新主机。旧版升级前请备份数据库和节点配置，0.17 之前的节点与新版无法互建 TLS 隧道。'
-              echo
-            fi
             echo '### 一键安装面板'
-            echo '在使用 systemd 的 Linux 主机上以 root 将整个代码块粘贴到 Bash 中。脚本会按需补装缺失依赖，并核对本版本的脚本和安装包。'
+            echo '在使用 systemd 的 Linux 主机上以 root 在 Bash 中运行。请先安装 curl。升级前请备份配置和数据库，0.17 之前的节点需要安排维护窗口同步升级。'
             echo '```bash'
-            cat release/install-command.txt
+            echo "bash <(curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install-command.txt)"
             echo '```'
           } > "$RUNNER_TEMP/install-notes.md"
-          gh release create "$GITHUB_REF_NAME" release/* "${options[@]}" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/install-notes.md" --generate-notes
+          gh release create "$GITHUB_REF_NAME" release/* "${options[@]}" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/install-notes.md"

@@ -11,8 +11,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -49,31 +49,37 @@ func latestTag(refresh bool) (string, error) {
 		return "", fmt.Errorf("连接 GitHub 失败: %v", err)
 	}
 	res.Body.Close()
-	loc := res.Header.Get("Location")
-	i := strings.LastIndex(loc, "/releases/tag/")
-	if i < 0 {
-		return "", errors.New("没有找到已发布的版本")
+	tag, err := stableReleaseTag(res, updateRepo)
+	if err != nil {
+		return "", err
 	}
-	latestCache.tag, latestCache.at = loc[i+len("/releases/tag/"):], time.Now()
+	latestCache.tag, latestCache.at = tag, time.Now()
 	return latestCache.tag, nil
 }
 
-// newerVersion 判断 a 是否比 b 新，按 主.次.修订 逐段比较数字。
-func newerVersion(a, b string) bool {
-	pa, pb := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		var x, y int
-		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
-		}
-		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
-		}
-		if x != y {
-			return x > y
-		}
+// 只接受当前仓库的正式版标签。下载校验清单和程序时固定使用同一标签。
+func stableReleaseTag(res *http.Response, repo string) (string, error) {
+	if res.StatusCode < 300 || res.StatusCode >= 400 {
+		return "", fmt.Errorf("GitHub 未返回最新正式版（HTTP %d）", res.StatusCode)
 	}
-	return false
+	loc, err := res.Location()
+	if err != nil || loc.Scheme != "https" || !strings.EqualFold(loc.Host, "github.com") {
+		return "", errors.New("最新版本的跳转地址无效")
+	}
+	dir, tag := path.Split(loc.Path)
+	if !strings.EqualFold(dir, "/"+repo+"/releases/tag/") || len(tag) > 64 {
+		return "", errors.New("最新版本的仓库或标签无效")
+	}
+	version := releaseVersion.FindStringSubmatch(tag)
+	if version == nil || version[4] != "" {
+		return "", errors.New("最新发布不是有效的正式版")
+	}
+	return tag, nil
+}
+
+// 与节点滚动升级使用同一套版本规则，同版本号的正式版高于预发布版。
+func newerVersion(target, current string) bool {
+	return newerNodeVersion(target, current)
 }
 
 func updateSupported() string {
