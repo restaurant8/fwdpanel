@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-var version = "0.22.0-dev"
+var version = "0.23.0-dev"
 
 // localTunnelPort 是启动参数 -tunnel-port 指定的出口隧道端口，0 表示用设备组的设置。
 var localTunnelPort int
@@ -219,6 +219,7 @@ func main() {
 	idFile := flag.String("id-file", "node_id", "保存节点 ID 的文件")
 	recoveryTTL := flag.Duration("recovery-ttl", 24*time.Hour, "失联冷启动恢复有效期，最多 168h，0 关闭（环境变量 NODE_RECOVERY_TTL）")
 	name := flag.String("name", "", "节点名称，默认使用主机名")
+	hotUpgrade := flag.Bool("hot-upgrade", true, "允许滚动升级时交接 TCP 监听，需同时开启 enable-upgrade")
 	enableUpgrade := flag.Bool("enable-upgrade", false, "允许面板滚动升级本节点（默认关闭，仅 HTTPS 或本机面板）")
 	enableRestart := flag.Bool("enable-restart", false, "允许面板管理员重启本节点进程（默认关闭）")
 	enableTerm := flag.Bool("enable-terminal", false, "允许面板管理员通过在线终端在本机执行命令（以本进程的用户身份）")
@@ -333,7 +334,7 @@ func main() {
 		log.Fatal(err)
 	}
 	url := address.base + syncPath
-	if watchUpgrade(*enableUpgrade, address.base, uid) {
+	if watchUpgrade(*enableUpgrade, address.base, uid) || runManager(*enableUpgrade && *hotUpgrade, address.base, uid) {
 		return
 	}
 	skipPublicIP := os.Getenv("LOCAL_DEMO") == "1" || os.Getenv("NO_PUBLIC_IP") == "1"
@@ -366,6 +367,18 @@ func main() {
 	ctl := &control{service: svc, url: address.base, token: *token, uid: uid, enableTerm: *enableTerm, in: in,
 		nudge: make(chan struct{}, 1), terms: map[string]*termSession{}}
 	ctl.configureUpgrade(*enableUpgrade)
+	var phases <-chan string
+	if svc.worker != nil {
+		phases = svc.worker.phases
+	}
+	if in.previous != nil {
+		identity = startupIdentity
+		if pin != "" {
+			pin = spkiPin(identity.Leaf)
+		}
+		cached = nil
+	}
+	svc.invalidate = func() { store.discard() }
 	if env.healthCheck {
 		go runHealthCheck()
 	}
@@ -394,11 +407,32 @@ func main() {
 	applySync := func(resp *syncResp, req *syncReq) {
 		offline.cancel()
 		if checkRole && *outbound != (resp.Type == "out") {
+			if in.previous != nil {
+				writeLocal(in.previous.ch, "reject")
+				os.Exit(1)
+			}
 			store.discard()
 			log.Fatal("is-outbound 与面板设备组角色不符")
 		}
+		var hash [32]byte
+		if svc.worker != nil && svc.worker.link != nil {
+			hash = forwardingHash(resp)
+		}
+		if svc.verifying() && in.previous != nil && in.previous.auth != hash {
+			if writeLocal(in.previous.ch, "changed") == nil {
+				writeLocal(in.previous.ch, resp)
+			}
+			os.Exit(1)
+		}
+		if svc.last != nil && hash != svc.auth {
+			svc.updateDrain(resp)
+		}
+		svc.auth, svc.last = hash, resp
 		setGlobal(resp.Global, resp.GlobalTTL)
 		ctl.applyForwarding(resp, req, *revPort)
+		if in.previous != nil {
+			return
+		}
 		if err := store.save(time.Now(), resp, identity, out); err != nil {
 			// 更新失败时旧快照可能已被部分撤权，不保留旧文件。
 			store.discard()
@@ -408,7 +442,7 @@ func main() {
 	var retry retryBackoff
 	for {
 		req := syncReq{TLSSPKI: pin, UID: uid, Name: *name, Version: version, Advertise: *advertise,
-			Conns: tcpConns.Load() + udpConns.Load(), ConnsUDP: udpConns.Load(), Rules: in.statuses(),
+			Conns: tcpConns.Load() + udpConns.Load() + svc.draining(), ConnsUDP: udpConns.Load(), Rules: in.statuses(),
 			Status: probe.collect(), Terminal: *enableTerm, TunnelPort: localTunnelPort, Weight: *weight, RevPort: in.reversePort(), IPv6: *advertise6}
 		req.PanelURL, req.PanelMoveStatus = address.origin, address.status
 		req.PanelBackup = address.backup.report()
@@ -420,6 +454,10 @@ func main() {
 		req.LocalGroup = local
 		req.PortReport = true
 		out.reportPorts(&req)
+		if first && in.previous != nil {
+			p := &in.previous.ports
+			req.DirectPort, req.WSPort, req.TLSPort, req.UDPPort, req.Rules = p.DirectPort, p.WSPort, p.TLSPort, p.UDPPort, p.Rules
+		}
 		if req.IPv6 == "" && !skipPublicIP {
 			req.IPv6 = detectIPv6()
 		}
@@ -442,6 +480,13 @@ func main() {
 		wasFirst := first
 		resp, err := address.sync(&attempt, *token, &req, first)
 		lastSyncMS = 0
+		if err != nil && in.previous != nil {
+			if syncRejected(err) {
+				writeLocal(in.previous.ch, "reject")
+			}
+			svc.worker.send("lost")
+			os.Exit(1)
+		}
 		if err == nil {
 			// 只有正常同步成功才能确认本批。切换候选的试同步从不携带流量。
 			ackTraffic(req.TrafficID)
@@ -477,10 +522,12 @@ func main() {
 		} else if syncRejected(err) {
 			// 明确撤权不属于失联，先停止监听再处理控制连接和备用地址。
 			offline.cancel()
+			svc.updateDrain(nil)
+			svc.last = nil
 			ctl.stopForwarding()
 			store.discard()
 		}
-		if err != nil || resp.PanelMove == nil {
+		if in.previous == nil && (err != nil || resp.PanelMove == nil) {
 			if next := address.tryBackups(ctl, client, &req, time.Now(), offline.until, wasFirst, ctlStarted, err); next != nil {
 				resp, err = next, nil
 				lastSyncMS = 0
@@ -512,12 +559,14 @@ func main() {
 			if resp.Interval > 0 {
 				delay = time.Duration(resp.Interval) * time.Second
 			}
-			if next := address.migrate(ctl, client, &req, resp); next != nil {
-				store = storeForPanel()
-				applySync(next, &req)
+			if in.previous == nil {
+				if next := address.migrate(ctl, client, &req, resp); next != nil {
+					store = storeForPanel()
+					applySync(next, &req)
+				}
+				ctl.setBackupGuard(address.backup, client)
+				address.backup.warm(ctl, client, time.Now())
 			}
-			ctl.setBackupGuard(address.backup, client)
-			address.backup.warm(ctl, client, time.Now())
 			if address.backup.enabled() && !ctl.connected() {
 				delay = min(delay, 3*time.Second)
 			}
@@ -536,13 +585,15 @@ func main() {
 		}
 		if svc.verifying() {
 			delay = min(delay, 5*time.Second)
-			if in.failureCount()+out.failureCount() != 0 {
+			if in.failureCount()+out.failureCount() != 0 || in.previous != nil && in.previous.remaining() != 0 {
 				svc.worker.send("listener")
 			}
 		}
 		ctl.finishService(job, err == nil)
 		job = nil
 		select {
+		case phase := <-phases:
+			ctl.acceptHandoff(phase)
 		case <-offline.done:
 			offline = recoveryLease{}
 		case job = <-svc.requests:

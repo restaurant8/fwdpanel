@@ -3,7 +3,9 @@
 
 With -ldflags "-X main.version=0.15.9-dev" build nodeclient-old and with
 "-X main.version=0.15.8-dev" build nodeclient-bad. Build panel and nodeclient
-normally. Each node runs its own private copy, never the original in --bin-dir.
+normally. The hot scenario also uses nodeclient-mid and panel-mid at the same
+intermediate version. See scripts/test-rollouts.sh for all build flags.
+Each node runs its own private copy, never the original in --bin-dir.
 """
 
 import argparse
@@ -50,6 +52,11 @@ def echo(sock, _peer, _server):
             sock.sendall(buf)
 
 
+def echo_datagram(packet, peer, _server):
+    data, sock = packet
+    sock.sendto(data, peer)
+
+
 def exchange(sock):
     payload = secrets.token_bytes(2048)
     sock.sendall(payload)
@@ -76,8 +83,9 @@ def stop(proc):
 
 
 class Cluster:
-    def __init__(self, root, stack, binaries):
+    def __init__(self, root, stack, binaries, hot=False):
         self.root, self.stack, self.bin = root, stack, binaries
+        self.panel_binary = "panel-mid" if hot else "panel"
         self.dist = root / "dist"
         self.dist.mkdir()
         self.procs = {}
@@ -102,11 +110,15 @@ class Cluster:
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         stack.callback(server.shutdown)
+        if hot:
+            datagrams = stack.enter_context(socketserver.UDPServer(server.server_address, echo_datagram))
+            threading.Thread(target=datagrams.serve_forever, args=(0.05,), daemon=True).start()
+            stack.callback(datagrams.shutdown)
         # Two nodes share the monitor group but no listening port. The canary
         # has a dedicated ingress with a real TCP echo target.
         main = self.request("admin/groups", dict(name="pilot", type="in", ratio=1, direct_policy=1))
         pair = self.request("admin/groups", dict(name="pair", type="monitor", ratio=1))
-        self.request(f"admin/groups/{main['id']}/config", dict(disable_udp=True), method="PUT")
+        self.request(f"admin/groups/{main['id']}/config", dict(disable_udp=not hot), method="PUT")
         listener = bound(stack)
         self.entry = listener.getsockname()[1]
         self.request("rules", dict(name="echo", in_group_id=main["id"], listen_port=self.entry,
@@ -119,6 +131,8 @@ class Cluster:
             config = (f"base-url: http://{HOST}:{self.port}\ntoken: {json.dumps(group['token'])}\n"
                       f"name: {name}\nconnect-host: {HOST}\nenable-restart: true\n")
             flags = ["-enable-upgrade"]
+            if name == "canary" and not hot:
+                flags.append("-hot-upgrade=false")
             if name == "west":
                 config += "enable-upgrade: true\n"
                 flags = []
@@ -176,7 +190,7 @@ class Cluster:
 
     def start_panel(self):
         self.auth = ""
-        self.launch("panel", self.bin / "panel", "-listen", f"{HOST}:{self.port}", "-db", "qa.db",
+        self.launch("panel", self.bin / self.panel_binary, "-listen", f"{HOST}:{self.port}", "-db", "qa.db",
                     "-dist", str(self.dist), "-update-repo=", "-allow-register=false",
                     PANEL_ADMIN_PASSWORD=self.password)
 
@@ -378,6 +392,95 @@ class Cluster:
         self.check_ids()
         print("PASS changed download with same size rejected by pinned SHA-256 before any restart", flush=True)
 
+    def hot(self):
+        before = self.stage("nodeclient-bad")
+        image = self.root / NAMES[0] / "nodeclient"
+        assert before[0].get("hot_upgrade"), "no listener handoff capability"
+        with socket.create_connection((HOST, self.entry), timeout=4) as conn:
+            exchange(conn)
+            self.until(lambda: self.nodes()[0]["active"], "TCP session")
+            failed = self.create(self.body("upgrade", before[:1]))
+            self.wait_plan(failed, "failed", timeout=40)
+            exchange(conn)
+            self.probe()
+            assert digest(image) == self.old and self.ready()[0]["boot"] == before[0]["boot"]
+            print("PASS rejected candidate kept current worker and client", flush=True)
+            before = self.stage("nodeclient-mid")
+            aborted = self.create(self.body("upgrade", before[:1], verify_sec=12))
+            self.until(lambda: self.nodes()[0]["version"] == self.target, "candidate synchronization")
+            stop(self.procs.pop("panel"))
+            exchange(conn)
+            self.probe()
+            time.sleep(1)
+            self.start_panel()
+            self.wait_plan(aborted, "failed", timeout=50)
+            assert digest(image) == self.old and self.ready()[0]["boot"] == before[0]["boot"]
+            exchange(conn)
+            print("PASS panel outage before commit kept the old listener", flush=True)
+            before = self.ready(upgrade=True)
+            progress = []
+            finish = threading.Event()
+            errors = []
+            def pump():
+                try:
+                    while not finish.is_set():
+                        exchange(conn)
+                        self.probe()
+                        progress.append(time.monotonic())
+                        finish.wait(.025)
+                except Exception as exc:
+                    errors.append(exc)
+            worker = threading.Thread(target=pump, daemon=True)
+            worker.start()
+            try:
+                number = self.create(self.body("upgrade", before[:1]))
+                self.wait_plan(number, "succeeded", timeout=48)
+                after = self.ready()[0]
+                assert after["version"] == self.target and after["boot"] != before[0]["boot"]
+                assert after.get("draining", 0) >= 1 and not after.get("hot_upgrade")
+                assert digest(image) == digest(self.bin / "nodeclient-mid")
+                assert not any(self.root.glob("*/nodeclient.rollout-*"))
+                stop(self.procs.pop("panel"))
+                time.sleep(.4)
+                self.start_panel()
+                self.ready()
+            finally:
+                finish.set()
+                worker.join(timeout=6)
+            assert len(progress) > 10 and not errors and not worker.is_alive(), errors
+            exchange(conn)
+            self.probe()
+        self.until(lambda: self.nodes()[0].get("hot_upgrade") and not self.nodes()[0].get("draining"), "old process drain")
+        self.check_ids()
+        print("PASS existing and fresh TCP, rollback, panel outage, old worker drain", flush=True)
+        self.panel_binary = "panel"
+        before = self.stage("nodeclient")
+        self.target = self.request()["target_version"]
+        assert before[0].get("hot_upgrade")
+        with socket.create_connection((HOST, self.entry), timeout=4) as conn:
+            exchange(conn)
+            self.until(lambda: self.nodes()[0]["active"], "second TCP session")
+            number = self.create(self.body("upgrade", before[:1]))
+            self.wait_plan(number, "succeeded", timeout=48)
+            exchange(conn)
+            self.probe()
+            after = self.ready()[0]
+            assert after["version"] == self.target and after["boot"] != before[0]["boot"]
+            assert digest(image) == self.new
+        self.until(lambda: self.nodes()[0].get("hot_upgrade"), "second old process drain")
+        self.check_ids()
+        print("PASS consecutive live upgrades under a single supervisor", flush=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(4)
+            client.connect((HOST, self.entry))
+            for _ in range(2):
+                data = secrets.token_bytes(512)
+                client.send(data)
+                assert client.recv(1024) == data, "UDP listener was not transferred"
+                self.until(lambda: not self.nodes()[0].get("hot_upgrade"), "UDP blocks handoff")
+        self.probe()
+        print("PASS mixed listener UDP forwarding after upgrade and active UDP guard", flush=True)
+
     def success(self):
         before = self.stage("nodeclient")
         self.request(data=self.body("upgrade", before, target_version="0.0.1"), expected=409)
@@ -444,14 +547,16 @@ class Cluster:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", "--bin", type=Path, default=BIN, help="directory with test binaries")
-    parser.add_argument("--scenario", choices=("batch", "rollback", "success", "all"), default="all")
+    parser.add_argument("--scenario", choices=("batch", "rollback", "success", "hot", "all"), default="all")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O to keep assertions enabled")
     binaries = args.bin_dir.resolve()
     required = ["panel", "nodeclient", "nodeclient-old"]
-    if args.scenario in ("all", "rollback"):
+    if args.scenario in ("all", "rollback", "hot"):
         required.append("nodeclient-bad")
+    if args.scenario in ("all", "hot"):
+        required.extend(["nodeclient-mid", "panel-mid"])
     for name in required:
         if not (binaries / name).is_file():
             parser.error(f"missing {name}, see --help for build instructions")
@@ -459,6 +564,11 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with tempfile.TemporaryDirectory(prefix="fwdpanel-rollout-") as path, contextlib.ExitStack() as stack:
         # Resolve the macOS /var -> /private/var alias before the install path check.
+        if args.scenario in ("hot", "all"):
+            with tempfile.TemporaryDirectory(prefix="handoff-") as temp, contextlib.ExitStack() as stops:
+                Cluster(Path(temp).resolve(), stops, binaries, hot=True).hot()
+        if args.scenario == "hot":
+            raise SystemExit(0)
         cluster = Cluster(Path(path).resolve(), stack, binaries)
         for scenario in ("batch", "rollback", "success"):
             if args.scenario in ("all", scenario):

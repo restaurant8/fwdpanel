@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,8 @@ const serviceWindow = 30 * time.Second
 var serviceID = regexp.MustCompile("^[a-f0-9]{32}$")
 
 type serviceReport struct {
+	HotUpgrade     bool   `json:"hot_upgrade,omitempty"`
+	Draining       int64  `json:"draining,omitempty"`
 	Arch           string `json:"arch"`
 	UpgradeEnabled bool   `json:"upgrade_enabled"`
 	UpgradeID      string `json:"upgrade_id,omitempty"`
@@ -44,6 +47,10 @@ type serviceJob struct {
 }
 
 type serviceState struct {
+	previous       atomic.Pointer[oldGeneration]
+	last           *syncResp
+	auth           [32]byte
+	invalidate     func()
 	upgradeEnabled bool
 	worker         *upgradeWorker
 	upgrade        upgradeResult
@@ -105,14 +112,17 @@ func (s *serviceState) synced() {
 
 func (c *control) reportService() *serviceReport {
 	s := c.service
+	hot := c.hotEligible()
+	draining := s.draining()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &serviceReport{
+		HotUpgrade: hot, Draining: draining,
 		Arch: buildArch, UpgradeEnabled: s.upgradeEnabled && !blockSystemCommands(),
 		UpgradeID: s.upgrade.ID, UpgradeState: s.upgrade.State, UpgradeReason: s.upgrade.Reason,
 		Boot: s.boot, Receipt: s.receipt, RestartEnabled: s.restartEnabled && !env.disableExec,
 		UptimeSec: int64(time.Since(s.started) / time.Second), SyncAgeSec: int64(time.Since(s.applied) / time.Second),
-		Faults: c.in.failureCount() + s.out.failureCount(), Active: tcpConns.Load() + udpConns.Load(), Generation: s.generation,
+		Faults: c.in.failureCount() + s.out.failureCount(), Active: tcpConns.Load() + udpConns.Load() + draining, Generation: s.generation,
 	}
 }
 

@@ -77,11 +77,12 @@ func TestUpgradeOptIn(t *testing.T) {
 	}
 	f := flag.NewFlagSet("test", flag.ContinueOnError)
 	enabled := f.Bool("enable-upgrade", false, "")
+	hot := f.Bool("hot-upgrade", true, "")
 	path := filepath.Join(t.TempDir(), "config.yml")
-	if err := os.WriteFile(path, []byte("enable-upgrade: true\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("enable-upgrade: true\nhot-upgrade: false\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := loadNodeConfig(f, path); err != nil || !*enabled {
+	if err := loadNodeConfig(f, path); err != nil || !*enabled || *hot {
 		t.Fatal("YAML opt-in ignored")
 	}
 	for _, name := range []string{"LOCAL_DEMO", "DISABLE_EXECUTE"} {

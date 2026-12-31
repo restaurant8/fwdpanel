@@ -172,7 +172,9 @@ func (p *RolloutPlan) ready(batch []*RolloutItem, rows map[uint]serviceNode, now
 			stop = "节点架构已变化"
 		case p.Action == "upgrade" && upgradeProblem(n) != "":
 			stop = upgradeProblem(n)
-		case p.Action != "refresh" && n.Active > 0:
+		case p.Action == "upgrade" && n.Draining > 0:
+			wait = fmt.Sprintf("上一版本仍在转发 %d 个连接", n.Draining)
+		case p.Action != "refresh" && n.Active > 0 && !(p.Action == "upgrade" && n.HotUpgrade):
 			wait = fmt.Sprintf("等待 %d 个活动会话自然结束", n.Active)
 		}
 		switch {
@@ -201,6 +203,8 @@ func (p *RolloutPlan) ready(batch []*RolloutItem, rows map[uint]serviceNode, now
 }
 
 var upgradeReasons = map[string]string{
+	"handoff":       "接管条件变化或候选进程验证失败，原进程继续服务",
+	"changed":       "验证期间配置发生变化，已取消接管",
 	"active":        "检测到活动会话或尚未上报的流量",
 	"busy":          "节点正在执行其他维护操作",
 	"disabled":      "本机未授权或安装条件不满足",
@@ -320,7 +324,11 @@ func (item *RolloutItem) reconcile(t *gorm.DB, p *RolloutPlan, now int64) error 
 			if o.Faults != 0 {
 				item.finish("failed", "已提交新版，但复检发现监听异常，请核实节点状态", now)
 			} else {
-				item.finish("succeeded", "新程序已提交，版本、同步和监听已确认", now)
+				msg := "新程序已提交，版本、同步和监听已确认"
+				if o.Draining > 0 {
+					msg = fmt.Sprintf("新版已接管，切换时旧进程仍在转发 %d 个连接", o.Draining)
+				}
+				item.finish("succeeded", msg, now)
 			}
 		}
 	}
@@ -330,7 +338,7 @@ func (item *RolloutItem) reconcile(t *gorm.DB, p *RolloutPlan, now int64) error 
 func deliverUpgrade(tx *gorm.DB, nc *nodeConn, item RolloutItem, spec upgradeSpec) {
 	now := time.Now().Unix()
 	o := nc.service.snapshot()
-	if getNodeConnection(item.NodeID) != nc || nc.groupID != item.GroupID || !o.fresh(now) || now-item.StartedAt > 10 || o.Boot != item.Boot || !o.UpgradeEnabled || o.Faults != 0 || o.Active != 0 || o.Arch != item.Arch {
+	if getNodeConnection(item.NodeID) != nc || nc.groupID != item.GroupID || !o.fresh(now) || now-item.StartedAt > 10 || o.Boot != item.Boot || !o.UpgradeEnabled || o.Faults != 0 || o.Draining != 0 || spec.Hot && !o.HotUpgrade || !spec.Hot && o.Active != 0 || o.Arch != item.Arch {
 		serviceMu.Lock()
 		err := tx.Model(&RolloutItem{}).Where("id=? AND request=? AND state=?", item.ID, item.Request, "sent").Updates(map[string]any{"state": "failed", "message": "派发前进程、连接或会话状态变化，已停止升级", "finished_at": now}).Error
 		serviceMu.Unlock()
@@ -387,7 +395,7 @@ func stepRollout(tx *gorm.DB, id uint64, now int64) ([]func(), error) {
 			item.State, item.Message, item.StartedAt = "sent", "已派发，等待节点回执", now
 			if p.Action == "upgrade" {
 				item.Request, item.Deadline = randHex(16), now+210+int64(p.VerifySec)
-				spec := upgradeSpec{Version: p.TargetVersion, Arch: item.Arch, SHA256: item.Digest, Size: item.Size, VerifySec: p.VerifySec}
+				spec := upgradeSpec{Hot: n.HotUpgrade, Version: p.TargetVersion, Arch: item.Arch, SHA256: item.Digest, Size: item.Size, VerifySec: p.VerifySec}
 				sends = append(sends, func() { deliverUpgrade(tx, n.nc, *item, spec) })
 			} else {
 				d, err := reserveService(t, n, serviceCommand{Action: p.Action, Boot: item.Boot}, p.Operator, false, now)

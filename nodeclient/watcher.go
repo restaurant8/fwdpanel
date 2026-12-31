@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,6 +25,9 @@ const (
 
 // 沿用原进程内的身份，本次切换不创建、覆盖或重写节点 ID 文件。
 func trialUID() string {
+	if uid := os.Getenv(managerEnv); uid != "" {
+		return uid
+	}
 	for _, key := range []string{watchEnv, workerEnv} {
 		var t upgradeTrial
 		if raw := os.Getenv(key); raw != "" && json.Unmarshal([]byte(raw), &t) == nil && serviceID.MatchString(t.ID) {
@@ -34,6 +38,8 @@ func trialUID() string {
 }
 
 type upgradeWorker struct {
+	link     *net.UnixConn
+	phases   chan string
 	syncOK   atomic.Bool
 	events   *os.File
 	commands *os.File
@@ -99,19 +105,48 @@ func (c *control) configureUpgrade(enable bool) {
 	}
 	raw := os.Getenv(workerEnv)
 	os.Unsetenv(workerEnv)
-	if raw == "" {
+	managed := os.Getenv(managerEnv) != ""
+	os.Unsetenv(managerEnv)
+	if raw == "" && !managed {
 		return
+	}
+	if managed {
+		syscall.CloseOnExec(5)
+		if raw != "" {
+			syscall.CloseOnExec(6)
+		}
+		w := &upgradeWorker{events: os.NewFile(3, "events"), commands: os.NewFile(4, "commands"), phases: make(chan string, 2)}
+		syscall.CloseOnExec(3)
+		syscall.CloseOnExec(4)
+		w.link, err = unixChannel(os.NewFile(5, "control"))
+		if err != nil {
+			log.Fatal("看护通道不可用")
+		}
+		s.worker = w
+		go func() {
+			scan := bufio.NewScanner(w.commands)
+			for scan.Scan() {
+				w.phases <- scan.Text()
+			}
+			os.Exit(1)
+		}()
+		if raw == "" {
+			return
+		}
 	}
 	var t upgradeTrial
 	if json.Unmarshal([]byte(raw), &t) != nil || !serviceID.MatchString(t.ID) {
 		log.Fatal("升级验证参数无效")
 	}
-	w := &upgradeWorker{events: os.NewFile(3, "events"), commands: os.NewFile(4, "commands")}
-	syscall.CloseOnExec(3)
-	syscall.CloseOnExec(4)
+	w := s.worker
+	if !managed {
+		w = &upgradeWorker{events: os.NewFile(3, "events"), commands: os.NewFile(4, "commands")}
+		syscall.CloseOnExec(3)
+		syscall.CloseOnExec(4)
+	}
 	exe, ok := strings.CutSuffix(filepath.Dir(exe), ".rollout-"+t.ID)
 	switch {
-	case !s.upgradeEnabled || !ok || safeInstall(exe) == nil:
+	case !s.upgradeEnabled || !ok || safeInstall(exe) == nil || t.Spec.Hot != managed:
 		w.send("disabled")
 	case version != t.Spec.Version:
 		w.send("wrong_version")
@@ -125,6 +160,16 @@ func (c *control) configureUpgrade(enable bool) {
 		s.executable, s.worker = exe, w
 		c.maintenance.Lock()
 		s.setUpgrade(t.ID, "verifying", "")
+		if managed {
+			g, identity, err := inheritListeners(&t, c.panelURL())
+			if err != nil {
+				os.Exit(1)
+			}
+			startupIdentity = identity
+			s.previous.Store(g)
+			c.in.previous, s.out.previous = g, g
+			return
+		}
 		go func() {
 			// 管道也负责检测主进程意外退出。后台不可遗留仍在监听的子进程。
 			commands := bufio.NewScanner(w.commands)

@@ -271,6 +271,7 @@ func (e *muxEntry) connect(ctx context.Context, p *muxDial, out *outCfg, id rout
 			link.wire.warm.Store(&muxWarmup{entry: e, id: id})
 			e.backoff = 0
 			e.links = append(e.links, link)
+			go e.watchRetirement(link)
 			if current == nil {
 				e.retryAt = time.Time{}
 			} else {
@@ -374,19 +375,70 @@ wait:
 	return nil, p.err
 }
 
-// 只在发出目标握手前重试一次。优先使用现成的另一条连接，
+// 出口只在交接时开一条反向控制流。先让新请求改走其他连接，再确认
+// 已经选中本连接的请求都已开流，避免 GoAway 拒绝仍在网络中的 SYN。
+const muxRetire = "DRAIN/1\n"
+
+func (e *muxEntry) watchRetirement(link *muxLink) {
+	st, err := link.AcceptStream()
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	limit := time.Now().Add(dialTimeout)
+	st.SetDeadline(limit)
+	var b [len(muxRetire)]byte
+	if _, err = io.ReadFull(st, b[:]); err != nil || string(b[:]) != muxRetire {
+		return
+	}
+	e.mu.Lock()
+	e.links = slices.DeleteFunc(e.links, func(s *muxLink) bool { return s == link })
+	link.wire.warm.Store(nil)
+	e.mu.Unlock()
+	for link.opening.Load() > 0 {
+		if link.IsClosed() || time.Now().After(limit) {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	io.WriteString(st, "OK\n")
+}
+
+// 只在发出目标握手前重试。优先使用现成的另一条连接，
 // 已取消的请求不重试，也不能因此关闭其他流仍在使用的隧道。
 func (e *muxEntry) openStream(ctx context.Context, out *outCfg, id routeKey) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s, err := e.session(ctx, out, id)
+	if errors.Is(err, net.ErrClosed) && ctx.Err() == nil {
+		// 物理拨号完成后，等待者取得预留前已收到接管通知。
+		s, err = e.session(ctx, out, id)
+	}
 	if err != nil {
 		return nil, err
 	}
 	st, err := s.open(ctx)
 	if err == nil {
 		return st, nil
+	}
+	// 出口交接已发送 GoAway。只移出可选池，已有流由原传输继续服务。
+	// 多条物理连接可能一起交接，最多跳过原池的三条，不重放目标握手。
+	for attempts := 0; errors.Is(err, yamux.ErrRemoteGoAway) && attempts < 3; attempts++ {
+		e.mu.Lock()
+		e.links = slices.DeleteFunc(e.links, func(link *muxLink) bool { return link == s })
+		e.mu.Unlock()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		s, err = e.session(ctx, out, id)
+		if err != nil {
+			return nil, err
+		}
+		st, err = s.open(ctx)
+		if err == nil {
+			return st, nil
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

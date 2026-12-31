@@ -27,6 +27,7 @@ export type Action = keyof typeof operations
 export type Control = keyof typeof controls
 export type Settings = typeof defaults
 export interface RolloutNode extends ServiceNode {
+  hot_upgrade?: boolean; draining?: number
   arch: string; can_upgrade: boolean; upgrade_enabled: boolean; upgrade_problem: string; plan_id: number
 }
 export interface Item {
@@ -48,6 +49,8 @@ const has = (o: object, k: string) => typeof k === 'string' && Object.prototype.
 const unique = (ids: number[]) => new Set(ids).size === ids.length
 export const healing = (action: Action): action is 'enable' | 'disable' => action === 'enable' || action === 'disable'
 export const draining = (action: Action) => action === 'restart' || action === 'upgrade'
+export const handoff = (n: RolloutNode, action: Action) => action === 'upgrade' && n.hot_upgrade === true && !n.draining
+export const waitsForIdle = (n: RolloutNode, action: Action) => draining(action) && n.active > 0 && !handoff(n, action)
 export const pending = (p: Plan) => p.state === 'running' || p.state === 'paused' || p.state === 'cancelling'
 
 export function validSettings(settings: Settings) {
@@ -71,6 +74,8 @@ function checkPlan(p: Plan) {
 export function readRollouts(data: RolloutData) {
   if (!data || !id(data.now) || typeof data.target_version !== 'string' || !Array.isArray(data.nodes)
     || !data.nodes.every((n) => n && id(n.id) && count(n.plan_id) && typeof n.arch === 'string'
+      && (n.hot_upgrade === undefined || typeof n.hot_upgrade === 'boolean')
+      && (n.draining === undefined || (count(n.draining) && n.draining <= n.active))
       && typeof n.can_upgrade === 'boolean' && typeof n.upgrade_enabled === 'boolean' && typeof n.upgrade_problem === 'string')
     || !unique(data.nodes.map((n) => n.id)) || !Array.isArray(data.plans) || !data.plans.every(checkPlan)
     || !unique(data.plans.map((p) => p.id))) {

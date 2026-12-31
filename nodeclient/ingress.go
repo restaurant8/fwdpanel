@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
@@ -38,11 +37,16 @@ type ruleListener struct {
 }
 
 type ingress struct {
-	repair  chan struct{}
-	revPort int
-	rev     net.Listener
-	mu      sync.Mutex
-	ls      map[uint]*ruleListener
+	previous  *oldGeneration
+	accepting sync.WaitGroup
+	handling  atomic.Int64
+	udpLive   atomic.Int64
+	pause     atomic.Pointer[udpPause]
+	repair    chan struct{}
+	revPort   int
+	rev       net.Listener
+	mu        sync.Mutex
+	ls        map[uint]*ruleListener
 }
 
 func newIngress() *ingress { return &ingress{ls: map[uint]*ruleListener{}} }
@@ -181,7 +185,7 @@ func (l *ruleListener) listen() {
 			if l.lns[h] != nil || lns[h] != nil {
 				continue
 			}
-			ln, err := net.Listen("tcp", net.JoinHostPort(h, fmt.Sprint(l.port)))
+			ln, err := l.in.previous.tcp(socketKey{l.id, h, l.port, "tcp"})
 			if err != nil {
 				failed = err
 				break
@@ -194,7 +198,7 @@ func (l *ruleListener) listen() {
 			if l.pcs[h] != nil || pcs[h] != nil {
 				continue
 			}
-			pc, err := net.ListenPacket("udp", net.JoinHostPort(h, fmt.Sprint(l.port)))
+			pc, err := l.in.previous.udp(socketKey{l.id, h, l.port, "udp"})
 			if err != nil {
 				failed = err
 				break
@@ -226,20 +230,27 @@ func (l *ruleListener) listen() {
 	log.Printf("规则 #%d 开始监听端口 %d (%s)", l.id, l.port, l.proto)
 	for h, ln := range lns {
 		l.lns[h] = ln
+		generation := l.in.previous
+		l.in.accepting.Add(1)
 		go func() {
 			defer l.lostBinding(h, ln, nil)
+			defer l.in.accepting.Done()
+			generation.wait()
 			for {
 				c, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				go l.handle(c)
+				l.in.handling.Add(1)
+				go func() { defer l.in.handling.Add(-1); l.handle(c) }()
 			}
 		}()
 	}
 	for h, pc := range pcs {
 		l.pcs[h] = pc
+		generation := l.in.previous
 		go func() {
+			generation.wait()
 			defer l.lostBinding(h, nil, pc)
 			l.serveUDP(pc.(*net.UDPConn))
 		}()

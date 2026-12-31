@@ -15,6 +15,7 @@ import (
 
 // 面板只记已确认的目标、版本和包摘要。下载地址由节点自行按面板和本机架构构造。
 type upgradeSpec struct {
+	Hot       bool   `json:"hot,omitempty"`
 	Version   string `json:"version"`
 	Arch      string `json:"arch"`
 	SHA256    string `json:"sha256"`

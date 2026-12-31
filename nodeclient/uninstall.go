@@ -142,7 +142,7 @@ func verifyNodeService(service string, pid int) error {
 	return nil
 }
 
-// 滚动升级成功后，systemd 的 MainPID 是持有旧映像的看护进程。
+// systemd 的 MainPID 是看护进程。首次启动与节点使用相同映像，升级后仍持有旧映像。
 // 同时验证直属关系、可执行文件和控制组，不能借任意进程卸载其他服务。
 func supervisedBy(pid int, mainPID, exe string) bool {
 	id, err := strconv.Atoi(mainPID)
@@ -152,7 +152,7 @@ func supervisedBy(pid int, mainPID, exe string) bool {
 	parent := "/proc/" + mainPID
 	child := "/proc/" + strconv.Itoa(pid)
 	binary, err := os.Readlink(parent + "/exe")
-	if err != nil || binary != exe+" (deleted)" {
+	if err != nil || (binary != exe && binary != exe+" (deleted)") {
 		return false
 	}
 	status, err := os.ReadFile(child + "/status")

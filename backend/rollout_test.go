@@ -354,3 +354,50 @@ func TestRolloutNoPartialDispatch(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+func TestRolloutActiveHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hot      bool
+		draining int64
+		action   string
+		jobs     int
+	}{
+		{"capable", true, 0, "upgrade", 1},
+		{"legacy", false, 0, "upgrade", 0},
+		{"draining", false, 1, "upgrade", 0},
+		{"restart", true, 0, "restart", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Unix()
+			u, nc, r, req := rolloutFixture(t, now)
+			r.Active, r.HotUpgrade, r.Draining = 2, tc.hot, tc.draining
+			r.RestartEnabled = true
+			nc.service.observe(r, now)
+			req.Action = tc.action
+			if req.Action == "restart" {
+				req.TargetVersion = ""
+			}
+			p, err := createRollout(db, u, req, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			item := rolloutStep(t, p.ID, now, tc.jobs).Items[0]
+			want := "waiting"
+			if tc.jobs > 0 {
+				want = "sent"
+			}
+			if item.State != want {
+				t.Fatal(item.State, item.Message)
+			}
+			r.Draining = 3
+			if r.valid() {
+				t.Fatal("old connections exceed total")
+			}
+		})
+	}
+	// Old strict decoders must never see the optional hot flag when waiting for idle.
+	b, _ := json.Marshal(upgradeSpec{})
+	if strings.Contains(string(b), "hot") {
+		t.Fatal("unexpected hot field in a legacy job")
+	}
+}

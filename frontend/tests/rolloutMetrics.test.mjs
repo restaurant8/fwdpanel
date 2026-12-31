@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  additions, batches, bounds, candidates, defaults, initialSelection, inspect, itemStates, maxTargets, pending,
+  additions, batches, bounds, candidates, defaults, initialSelection, inspect, itemStates, maxTargets, pending, handoff, waitsForIdle,
   planStates, problem, progress, readRollouts, receipt, submission, validSettings,
 } from '../src/pages/admin/rolloutMetrics.ts'
 
@@ -143,4 +143,19 @@ test('校验回执中的目标和首台节点，进度明确区分回滚、超�
   }
   const items = Object.keys(itemStates).map((state, i) => ({ ...item, node_id: i + 1, state }))
   assert.deepEqual(progress({ ...plan, items }), { total: 9, done: 5, success: 1, failed: 2, rolledBack: 1, cancelled: 1 })
+})
+
+test('TCP 交接仅适用于支持该能力且没有上一代连接的升级，旧节点和重启仍等待空闲', () => {
+  const capable = { ...node, hot_upgrade: true }
+  assert.equal(handoff(capable, 'upgrade'), true)
+  assert.equal(waitsForIdle(capable, 'upgrade'), false)
+  assert.equal(waitsForIdle(capable, 'restart'), true)
+  assert.equal(waitsForIdle(node, 'upgrade'), true)
+  assert.equal(waitsForIdle({ ...node, active: 0 }, 'upgrade'), false)
+  assert.equal(handoff({ ...capable, draining: 1 }, 'upgrade'), false)
+  assert.equal(waitsForIdle({ ...capable, draining: 1 }, 'upgrade'), true)
+  assert.doesNotThrow(() => readRollouts(changed({ draining: 1, hot_upgrade: false })))
+  for (const patch of [{ hot_upgrade: 'true' }, { draining: -1 }, { draining: node.active + 1 }]) {
+    assert.throws(() => readRollouts(changed(patch)))
+  }
 })

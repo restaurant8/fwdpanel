@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -142,6 +143,13 @@ func (l *ruleListener) serveUDP(pc *net.UDPConn) {
 	for {
 		n, addr, err := pc.ReadFromUDPAddrPort(buf)
 		if err != nil {
+			if l.in != nil {
+				if p := l.in.pause.Load(); p != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+					p.stopped <- struct{}{}
+					<-p.resume
+					continue
+				}
+			}
 			return
 		}
 		mu.Lock()
@@ -157,7 +165,13 @@ func (l *ruleListener) serveUDP(pc *net.UDPConn) {
 			continue
 		}
 		sessions[addr] = s
+		if l.in != nil {
+			l.in.udpLive.Add(1)
+		}
 		go func() {
+			if l.in != nil {
+				defer l.in.udpLive.Add(-1)
+			}
 			l.runUDPSession(pc, net.UDPAddrFromAddrPort(addr), s)
 			s.stop()
 			mu.Lock()

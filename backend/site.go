@@ -12,10 +12,10 @@ import (
 )
 
 // 用 var 而不是 const：测试在线升级时可以用 -ldflags "-X main.panelVersion=..." 构建一个"旧版本"
-var panelVersion = "0.22.0-dev"
+var panelVersion = "0.23.0-dev"
 
 // nodeVersion 是内嵌的节点端安装包的版本，升级计划只允许安装更高版本。
-var nodeVersion = "0.22.0-dev"
+var nodeVersion = "0.23.0-dev"
 
 // ---------- KV：站点设置、支付通道、套餐、兑换码、推送设置 ----------
 

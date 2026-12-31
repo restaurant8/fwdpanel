@@ -38,6 +38,11 @@ type egressCfg struct {
 
 // egress 在隧道端口上接受入口（或上一跳链式出口）的连接，并替它们连接目标。
 type egress struct {
+	previous  *oldGeneration
+	accepting sync.WaitGroup
+	handling  atomic.Int64
+	sessions  sync.Map
+	retiring  atomic.Bool
 	repair    chan struct{}
 	faults    int
 	wanted    *syncResp
@@ -206,24 +211,26 @@ func (e *egress) listen(r *syncResp) error {
 }
 
 func (e *egress) listenTransport(kind string, port int, alpn []string) (net.Listener, error) {
-	addr := net.JoinHostPort(tunnelBindHost(), fmt.Sprint(port))
-	var ln net.Listener
-	var err error
+	generation := e.previous
+	raw, err := generation.tcp(socketKey{0, tunnelBindHost(), port, kind})
+	if err != nil {
+		return nil, err
+	}
+	tcp := raw.(*net.TCPListener)
+	var ln net.Listener = &countedListener{tcp, &e.handling}
 	if kind == "tls" {
 		conf, configErr := nodeServerTLS(alpn, func(pin string) bool {
 			cfg := e.cfg.Load()
 			return cfg != nil && cfg.tlsClients[pin]
 		})
 		if configErr != nil {
+			raw.Close()
 			return nil, configErr
 		}
-		ln, err = tls.Listen("tcp", addr, conf)
-	} else {
-		ln, err = net.Listen("tcp", addr)
+		ln = tls.NewListener(ln, conf)
 	}
-	if err != nil {
-		return nil, err
-	}
+	ln = &exportableListener{ln, tcp}
+	e.accepting.Add(1)
 	if kind == "ws" {
 		handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			switch e.selected.Load() {
@@ -253,11 +260,15 @@ func (e *egress) listenTransport(kind string, port int, alpn []string) (net.List
 		})
 		go func() {
 			defer e.lostBinding(kind, ln)
+			defer e.accepting.Done()
+			generation.wait()
 			(&http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second}).Serve(ln)
 		}()
 	} else {
 		go func() {
 			defer e.lostBinding(kind, ln)
+			defer e.accepting.Done()
+			generation.wait()
 			for {
 				c, err := ln.Accept()
 				if err != nil {
@@ -351,12 +362,23 @@ func (e *egress) handle(c net.Conn) {
 		return
 	}
 	c.SetDeadline(time.Time{})
-	sess, err := yamux.Server(&muxWriter{Conn: c}, muxConfig())
+	config := muxConfig()
+	// 出口主动打开的唯一流是交接通知。旧入口不会读取它，不能让
+	// yamux 的开流超时关闭承载正常业务的整条隧道。
+	config.StreamOpenTimeout = 0
+	sess, err := yamux.Server(&muxWriter{Conn: c}, config)
 	if err != nil {
 		c.Close()
 		return
 	}
 	defer sess.Close()
+	e.sessions.Store(sess, sync.OnceFunc(func() { go retireSession(sess) }))
+	defer e.sessions.Delete(sess)
+	if e.retiring.Load() {
+		if retire, ok := e.sessions.Load(sess); ok {
+			retire.(func())()
+		}
+	}
 	for {
 		st, err := sess.AcceptStream()
 		if err != nil {

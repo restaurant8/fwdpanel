@@ -3,7 +3,7 @@ import { Alert, App, Button, Form, InputNumber, Modal, Typography } from 'antd'
 import { api, ApiError } from '../../api'
 import { errMsg } from '../../util'
 import {
-  batches, bounds, defaults, draining, healing, inspect, operations, Plan, receipt, RolloutData, Selection, Settings, submission,
+  batches, bounds, defaults, draining, handoff, waitsForIdle, healing, inspect, operations, Plan, receipt, RolloutData, Selection, Settings, submission,
 } from './rolloutMetrics'
 import { titleOf } from './serviceMetrics'
 
@@ -61,7 +61,8 @@ export default function RolloutPreview({ selection, data, stale, checking, reloa
   const disabled = !!issue || checking || !!error
   const nodes = review.map((r) => r.node)
   const groups = healing(action) ? [nodes] : batches(nodes, action, size)
-  const waiting = nodes.filter((n) => n.active > 0).length
+  const waiting = nodes.filter((n) => waitsForIdle(n, action)).length
+  const hot = nodes.filter((n) => handoff(n, action)).length
 
   const submit = (settings: Partial<Settings>) => {
     if (disabled) return
@@ -104,8 +105,10 @@ export default function RolloutPreview({ selection, data, stale, checking, reloa
           {draining(action) ? <Alert showIcon type="warning"
             message={action === 'upgrade' ? '目标版本 ' + version + ' · 首台单独验证' : '节点进程将分批重启'}
             description={<>
-              同组分批，{waiting} 台需等待会话结束，不强制断开。重启会短暂中断转发，请确认备用线路可用。
-              {action === 'upgrade' && '新版本启动或验证失败时，节点尝试自动回滚。'}
+              同组分批，{waiting} 台需等待会话结束。
+              {action === 'upgrade'
+                ? <>预计 {hot} 台使用 TCP 接管，旧连接可继续转发。其余节点空闲后升级，期间可能短暂中断。以派发前的节点状态为准，验证失败自动回退。</>
+                : '重启会短暂中断转发，请确认备用线路可用。'}
               失败或超时将停止后续批次，保留此前成功的结果。
             </>} />
             : <Alert showIcon type="info" message="按批重新同步规则" description="无需等待会话结束。失败或超时会停止后续批次。" />}
@@ -127,7 +130,7 @@ export default function RolloutPreview({ selection, data, stale, checking, reloa
             <span>{titleOf(n)} · {n.group_name} #{n.group_id}</span>
             <Typography.Text type="secondary">{healing(action)
               ? (n.policy.auto_restart ? '已配置自动重启' : '仅同步') + (n.online ? '' : ' · 离线')
-              : (n.version || '版本未知') + (action === 'upgrade' ? ' · ' + n.arch : '')
+              : (n.version || '版本未知') + (action === 'upgrade' ? ' · ' + n.arch + (handoff(n, action) ? ' · TCP 接管' : ' · 空闲升级') : '')
                 + (draining(action) ? ' · ' + n.active + ' 个会话' : '')}</Typography.Text>
           </div>)}</div>
         </div>)}

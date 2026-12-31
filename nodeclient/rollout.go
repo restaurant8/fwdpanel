@@ -20,6 +20,7 @@ import (
 
 // 升级任务只描述发布物。来源和本机安装路径始终由本机决定。
 type upgradeSpec struct {
+	Hot       bool   `json:"hot,omitempty"`
 	Version   string `json:"version"`
 	Arch      string `json:"arch"`
 	SHA256    string `json:"sha256"`
@@ -324,7 +325,15 @@ func (c *control) queueUpgrade(m ctlMsg) {
 		c.maintenance.Unlock()
 		c.upgradeAck(j, "busy")
 	default:
-		if reason := c.upgradeBlock(); reason != "" {
+		reason := c.upgradeBlock()
+		if m.Upgrade.Hot {
+			if c.hotEligible() {
+				reason = ""
+			} else {
+				reason = "active"
+			}
+		}
+		if reason != "" {
 			c.maintenance.Unlock()
 			if reason == "active" {
 				c.upgradeAck(j, reason)
@@ -369,7 +378,11 @@ func (c *control) stageUpgrade(j *serviceJob) {
 func (c *control) finishUpgrade(j *serviceJob, synced bool) {
 	reason := "disconnected"
 	if synced {
-		reason = c.beginUpgrade(j, syscall.Exec)
+		if j.upgrade.Spec.Hot {
+			reason = c.handoff(j)
+		} else {
+			reason = c.beginUpgrade(j, syscall.Exec)
+		}
 	}
 	j.upgrade.cleanup(c.service.executable)
 	c.failUpgrade(j, reason)

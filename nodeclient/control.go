@@ -55,6 +55,7 @@ type control struct {
 	nudge           chan struct{} // 面板要求立即同步
 
 	wmu              sync.Mutex
+	parked           chan struct{}
 	backupGuard      *backupCheck
 	dialCancel       context.CancelFunc
 	ws               *websocket.Conn
@@ -185,6 +186,13 @@ func waitControlRetry(ctx context.Context, retry *retryBackoff) {
 func (c *control) run() {
 	var retry retryBackoff
 	for {
+		c.wmu.Lock()
+		park := c.parked
+		c.wmu.Unlock()
+		if park != nil {
+			<-park
+			continue
+		}
 		ctx, endpoint := c.controlAttempt()
 		if !c.verifyReconnect(ctx, endpoint) {
 			waitControlRetry(ctx, &retry)
@@ -211,7 +219,7 @@ func (c *control) run() {
 		connectedAt := time.Now()
 		ws.SetReadLimit(1 << 20)
 		c.wmu.Lock()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || c.parked != nil {
 			c.wmu.Unlock()
 			ws.Close()
 			retry = 0

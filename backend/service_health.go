@@ -8,6 +8,8 @@ import (
 )
 
 type serviceNode struct {
+	HotUpgrade     bool   `json:"hot_upgrade,omitempty"`
+	Draining       int64  `json:"draining,omitempty"`
 	PlanID         uint64 `json:"plan_id"`
 	Arch           string `json:"arch"`
 	UpgradeEnabled bool   `json:"upgrade_enabled"`
@@ -72,6 +74,7 @@ func evaluateService(n Node, group DeviceGroup, p ServicePolicy, nc *nodeConn, h
 	}
 	o := nc.service.snapshot()
 	r.nc, r.Boot, r.ReportedAt, r.Generation = nc, o.Boot, o.at, o.Generation
+	r.HotUpgrade, r.Draining = o.HotUpgrade, o.Draining
 	r.Arch, r.UpgradeEnabled, r.groupBusy = o.Arch, o.UpgradeEnabled, h.groupPending
 	if o.Boot == "" {
 		r.State = "unsupported"

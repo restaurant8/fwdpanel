@@ -12,6 +12,8 @@ import (
 // 管理能力来自已认证的控制连接，不根据节点版本或终端权限猜测。
 // Boot 是单次进程启动标识。Receipt 是重启后新进程继承的任务回执，不发给浏览器。
 type serviceReport struct {
+	HotUpgrade     bool   `json:"hot_upgrade,omitempty"`
+	Draining       int64  `json:"draining,omitempty"`
 	Arch           string `json:"arch,omitempty"`
 	UpgradeEnabled bool   `json:"upgrade_enabled,omitempty"`
 	UpgradeID      string `json:"upgrade_id,omitempty"`
@@ -40,7 +42,7 @@ func (r serviceReport) valid() bool {
 		(r.UpgradeID == "" || serviceToken.MatchString(r.UpgradeID)) && serviceToken.MatchString(r.Boot) && (r.Receipt == "" || serviceToken.MatchString(r.Receipt)) &&
 		r.UptimeSec >= 0 && r.UptimeSec <= 1<<40 && r.SyncAgeSec >= 0 && r.SyncAgeSec <= 1<<40 &&
 		r.Generation >= 0 && r.Generation <= 1<<52 && r.Faults >= 0 && r.Faults <= 1<<24 &&
-		r.Active >= 0 && r.Active <= 1<<31-1
+		r.Draining >= 0 && r.Draining <= int64(r.Active) && r.Active >= 0 && r.Active <= 1<<31-1
 }
 
 type serviceObservation struct {
